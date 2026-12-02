@@ -309,6 +309,59 @@ fn listener(const std::filesystem::path &directory) -> bool {
                    !transport::adopt(dynamips::host::file_descriptor{}),
                "invalid endpoints return typed failures");
 }
+
+fn persistent(const std::filesystem::path &directory) -> bool {
+  const let path = (directory / "persistent.sock").string();
+  let server = transport::listen(path, false, true);
+  if (!check(server && (*server)->poll().has_value(),
+             "persistent listener starts accepting"))
+    return false;
+  const std::array<std::byte, 3> bytes{std::byte{'a'}, std::byte{'b'},
+                                       std::byte{'c'}};
+  if (!check((*server)->send(bytes) == bytes.size() &&
+                 (*server)->pending_output() == 0,
+             "output without a client is discarded, not queued"))
+    return false;
+  asio::io_context context;
+  for (int round = 0; round < 2; round++) {
+    asio::local::stream_protocol::socket peer{context};
+    std::error_code error;
+    error = peer.connect(asio::local::stream_protocol::endpoint{path}, error);
+    if (!check(!error, "client connects to persistent listener"))
+      return false;
+    for (int i = 0; i < 100 && !(*server)->connected(); i++)
+      if (!check((*server)->poll(std::chrono::milliseconds{10}).has_value(),
+                 "poll while accepting"))
+        return false;
+    if (!check((*server)->connected() && (*server)->send(bytes) == 3,
+               "accepted client receives output"))
+      return false;
+    for (int i = 0; i < 100 && (*server)->pending_output(); i++)
+      if (!check((*server)->poll(std::chrono::milliseconds{10}).has_value(),
+                 "poll while writing"))
+        return false;
+    std::array<std::byte, 3> received{};
+    std::size_t count = 0;
+    while (!error && count < received.size())
+      count += peer.read_some(
+          asio::buffer(received.data() + count, received.size() - count),
+          error);
+    if (!check(!error && count == 3 && received == bytes,
+               "client reads console output"))
+      return false;
+    error = peer.close(error);
+    for (int i = 0; i < 100 && (*server)->connected(); i++)
+      if (!check((*server)->poll(std::chrono::milliseconds{10}).has_value(),
+                 "disconnect is not a transport failure"))
+        return false;
+    if (!check(!(*server)->connected() && (*server)->send(bytes) == 3,
+               "listener returns to accepting after a client leaves"))
+      return false;
+  }
+  return check((*server)->close().has_value() &&
+                   !std::filesystem::exists(path),
+               "persistent listener removes its path");
+}
 } // namespace
 
 fn main() -> int {
@@ -319,13 +372,13 @@ fn main() -> int {
       return 1;
     const let passed = listener(directory) && receive_backpressure() &&
                        transmit_backpressure() && guest_echo() &&
-                       disconnect_and_cancel();
+                       disconnect_and_cancel() && persistent(directory);
     std::error_code error;
     std::filesystem::remove_all(directory, error);
     if (!passed || !check(!error, "remove socket fixture directory"))
       return 1;
     std::println("console: real Unix streams, partial transfers, backpressure, "
-                 "EOF and settled cancellation passed");
+                 "EOF, settled cancellation and persistent reattach passed");
     return 0;
   } catch (const std::exception &error) {
     std::println(stderr, "console test: {}", error.what());

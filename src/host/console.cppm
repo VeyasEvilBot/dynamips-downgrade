@@ -42,8 +42,11 @@ public:
   console_transport(const console_transport &) = delete;
   fn operator=(const console_transport &) -> console_transport & = delete;
 
+  // A persistent listener accepts a new client after each disconnect and
+  // discards output while none is attached, like an unplugged serial line.
   [[nodiscard]] static fn listen(std::string_view path,
-                                  bool process_signals = false) noexcept
+                                  bool process_signals = false,
+                                  bool persistent = false) noexcept
       -> std::expected<std::unique_ptr<console_transport>, std::error_code> {
     if (path.empty() || path.find('\0') != std::string_view::npos)
       return std::unexpected(std::make_error_code(std::errc::invalid_argument));
@@ -52,6 +55,7 @@ public:
           std::make_error_code(std::errc::filename_too_long));
     try {
       let result = std::unique_ptr<console_transport>{new console_transport};
+      result->persistent_ = persistent;
       const std::filesystem::path requested{path};
       std::error_code error;
       result->path_ = std::filesystem::absolute(requested, error);
@@ -209,6 +213,8 @@ public:
   // Accepted bytes are copied into owned storage before the caller releases
   // them.
   fn send(std::span<const std::byte> bytes) noexcept -> std::size_t {
+    if (persistent_ && !connected_ && !stopping_ && !failure_)
+      return bytes.size();
     if (!connected_ || stopping_ || failure_ || tx_size_ != 0)
       return 0;
     const let count = std::min(bytes.size(), tx_.size());
@@ -270,7 +276,7 @@ private:
   std::error_code failure_;
   bool owns_path_ = false, connected_ = false, input_closed_ = false;
   bool accepting_ = false, reading_ = false, writing_ = false;
-  bool stopping_ = false, interrupted_ = false;
+  bool stopping_ = false, interrupted_ = false, persistent_ = false;
 
   console_transport() = default;
 
@@ -287,6 +293,8 @@ private:
             return;
           }
           connected_ = true;
+          if (persistent_)
+            return;
           error = acceptor_.close(error);
           if (error)
             failure_ = error;
@@ -299,8 +307,12 @@ private:
       let completed = [this](std::error_code error,
                               std::size_t count) noexcept {
         reading_ = false;
-        if (stopping_)
+        if (stopping_ || (persistent_ && error == asio::error::operation_aborted))
           return;
+        if (persistent_ && error) {
+          disconnect();
+          return;
+        }
         rx_head_ = 0;
         rx_size_ = count;
         if (interactive_) {
@@ -327,8 +339,12 @@ private:
       let completed = [this](std::error_code error,
                               std::size_t count) noexcept {
         writing_ = false;
-        if (stopping_)
+        if (stopping_ || (persistent_ && error == asio::error::operation_aborted))
           return;
+        if (persistent_ && error) {
+          disconnect();
+          return;
+        }
         tx_head_ += count;
         tx_size_ -= count;
         if (tx_size_ == 0)
@@ -342,6 +358,16 @@ private:
       else
         socket_.async_write_some(bytes, std::move(completed));
     }
+  }
+
+  // Pending operations on the old socket complete as aborted and are ignored.
+  fn disconnect() noexcept -> void {
+    std::error_code ignored;
+    ignored = socket_.close(ignored);
+    connected_ = false;
+    input_closed_ = false;
+    rx_head_ = rx_size_ = 0;
+    tx_head_ = tx_size_ = 0;
   }
 
   fn shutdown() noexcept -> std::error_code {
