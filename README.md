@@ -106,15 +106,18 @@ validation across physical aliases and repeated guest PCs. Paths are bounded by
 32 blocks, 256 words and four translated pages; native execution retains the existing
 instruction, block and Compare limits. Dispatcher-owned code descriptors use an
 explicit stable-range contract; general callers retain live descriptor checks.
-
+The standalone frontend services host I/O every 1024 guest blocks rather than
+64. Interrupts are still taken between blocks, Count timing is unchanged and
+idle console polling stays capped at 1 kHz; longer slices let exact Count-wait
+batches and dispatch amortize per-slice host work.
 
 A CPU-pinned screen using the same IOS 12.4(24)T5 image measured median launch to
-`Router>` of 33.800 s for the parent and 27.149 s with bounded paths (two paired
-starts per core, about 20% less time). Legacy reached the same prompt in 14.220 s
-in one reference start. These are host-specific startup checkpoints; the goal of
-beating legacy remains unmet. Count timing and device-service boundaries are
-unchanged. This does not establish sustained throughput or networking performance.
-See `benchmarks/README.md` for reproduction commands.
+`Router>` of 27.15 s with 64-block slices and 22.02 s with 1024-block slices
+(four interleaved pairs, about 19% less time). Legacy reached the same prompt in
+14.22 s in an earlier reference start. These are host-specific startup
+checkpoints; the goal of beating legacy remains unmet. This does not establish
+sustained throughput or networking performance. See `benchmarks/README.md` for
+reproduction commands.
 
 Unsupported operations report typed failures. Reaching the banner does not
 prove that other images, networking, persistence or teardown are ready.

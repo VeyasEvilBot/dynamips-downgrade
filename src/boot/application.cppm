@@ -45,6 +45,12 @@ import host.console;
 
 namespace {
 namespace machine = dynamips::machine;
+
+// Guest blocks between host service boundaries. Interrupts are still taken
+// between blocks and console polling stays capped at 1 kHz; larger slices let
+// exact Count-wait batches and dispatch amortize per-slice host work.
+constexpr std::size_t slice_blocks = 1024;
+
 fn load(const char *path)
     -> std::expected<dynamips::firmware::image, dynamips::firmware::error> {
   let result = dynamips::firmware::image::read(path);
@@ -312,7 +318,7 @@ fn run(const char *rom_path, const char *ios_path,
     }
     const let result = (*board)->run_slice(
         budget ? *budget - executed : std::numeric_limits<std::uint64_t>::max(),
-        64, dump_ir);
+        slice_blocks, dump_ir);
     if (transport) {
       const let serviced =
           service_console(*transport, services, io, next_console_poll);
