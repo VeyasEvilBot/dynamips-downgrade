@@ -2,7 +2,6 @@ module;
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <unistd.h>
 #include <cstddef>
 #include <cstdint>
@@ -347,10 +346,10 @@ private:
 
   static fn midplane_image() noexcept
       -> std::array<std::uint16_t, vxr_eeprom.size()> {
-    // IOS derives interface addresses from a 16-bit-aligned chassis base.
-    static std::atomic<std::uint32_t> next_id{0};
+    // Leave the low byte free for IOS to derive each interface address.
+    static std::uint32_t next_id = 0;
     const let pid = static_cast<std::uint32_t>(::getpid());
-    const let id = next_id.fetch_add(1, std::memory_order_relaxed);
+    const let id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
     let words = vxr_eeprom;
     words[6] = static_cast<std::uint16_t>(0xca00u | ((pid >> 16) & 0xff));
     words[7] = static_cast<std::uint16_t>(pid);

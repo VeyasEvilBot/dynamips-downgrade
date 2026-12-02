@@ -44,18 +44,18 @@ public:
         return std::unexpected(error);
       for (const let &peer : peers) {
         const let protocol = peer.endpoint().protocol();
-        result->socket_.open(protocol, error);
+        error = result->socket_.open(protocol, error);
         if (!error)
-          result->socket_.bind({protocol, local_port}, error);
+          error = result->socket_.bind({protocol, local_port}, error);
         if (!error)
-          result->socket_.connect(peer.endpoint(), error);
+          error = result->socket_.connect(peer.endpoint(), error);
         if (!error)
-          result->socket_.non_blocking(true, error);
+          error = result->socket_.non_blocking(true, error);
         if (!error)
           return result;
         std::error_code close_error;
         if (result->socket_.is_open()) {
-          result->socket_.close(close_error);
+          close_error = result->socket_.close(close_error);
           if (close_error)
             return std::unexpected(close_error);
         }

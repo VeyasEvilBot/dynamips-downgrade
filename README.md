@@ -185,6 +185,7 @@ in slot 0 or a PA-FE-TX in slots 1–6. Each card exposes port 0. For a
 two-router IOS check, build `c7200-boot`, set `DYNAMIPS_IOS_IMAGE` to a
 local 12.4(24)T5 image and run `python3 tests/c7200_ethernet.py /path/to/c7200-boot`.
 Pass `--pa-only` to run the check with just the UDP link on slot 1.
+
 `jit-playground` is a development fixture. The legacy `dynamips` executable
 retains its existing behavior.
 
