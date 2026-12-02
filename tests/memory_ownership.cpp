@@ -1008,6 +1008,248 @@ fn native_state_alias() -> void {
   backing_proofs::require(repeated && !*repeated && state.registers[2] == 1,
                           "the self-aliasing SC clears its reservation");
 }
+
+// Warm first-level write entries take the inline native store path; these
+// cases pin its observable contract against the checked helper.
+fn native_store_paths() -> void {
+  namespace cpu = jit::mips64;
+  namespace amd = jit::amd64;
+  namespace mem = jit::memory;
+  using backing_proofs::require;
+  watch_proofs::fixture f;
+  std::array<std::byte, 256 * 1024> scratch;
+  std::pmr::monotonic_buffer_resource arena{scratch.data(), scratch.size(),
+                                            std::pmr::null_memory_resource()};
+  let compiler = amd::compiler::create();
+  require(compiler.has_value(), "create native store compiler");
+  const let build = [&](std::span<const cpu::instruction_word> program,
+                        std::uint64_t pc, bool guard) {
+    let translated = cpu::translate(program, {pc}, arena);
+    require(translated.has_value(), "translate native store program");
+    let code = compiler->compile(*translated, arena, guard);
+    require(code.has_value(), "compile native store program");
+    return std::move(*code);
+  };
+  let &state = f.backing.cpu;
+  amd::compiled_block::execution_session session{state, *f.memory};
+  std::byte *const target = f.backing.extra.data() + 256;
+  const let warm = [&](const std::byte *pointer) {
+    require(f.memory->store<std::uint8_t>(f.address(pointer), 0).has_value(),
+            "warm the first-level write entry");
+  };
+  const let page = f.memory->stamp(f.backing.extra);
+
+  // SB/SH/SW/SD keep big-endian guest byte order and advance page versions.
+  constexpr std::array widths{
+      cpu::instruction_word{0xa0620000}, cpu::instruction_word{0xa4620002},
+      cpu::instruction_word{0xac620004}, cpu::instruction_word{0xfc620008}};
+  const let stores = build(widths, 0x4000, false);
+  warm(target);
+  const let before = page.value();
+  const let epoch = f.memory->external_generation();
+  state.registers[2] = 0x1122334455667788ULL;
+  state.registers[3] = f.address(target).value;
+  const let wrote = stores.execute(session);
+  constexpr std::array<std::uint8_t, 16> expected{
+      0x88, 0,    0x77, 0x88, 0x55, 0x66, 0x77, 0x88,
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+  bool bytes = true;
+  for (std::size_t i = 0; i < expected.size(); i++)
+    bytes = bytes && target[i] == static_cast<std::byte>(expected[i]);
+  require(wrote && wrote->instructions == 4 && bytes &&
+              page.value() == before + 4 &&
+              f.memory->external_generation() == epoch,
+          "native RAM stores keep byte order, versions and external epoch");
+
+  // An ordinary store between LL and SC clears the reservation.
+  constexpr std::array linked{cpu::instruction_word{0xc0640000},
+                              cpu::instruction_word{0xac650040},
+                              cpu::instruction_word{0xe0660000}};
+  const let interrupted = build(linked, 0x4100, false);
+  state.registers[6] = 7;
+  const let cleared = interrupted.execute(session);
+  require(cleared && cleared->instructions == 3 && state.registers[6] == 0,
+          "a warm native store clears the LL reservation before SC");
+  constexpr std::array direct{cpu::instruction_word{0xc0640000},
+                              cpu::instruction_word{0xe0660000}};
+  const let paired = build(direct, 0x4200, false);
+  state.registers[6] = 7;
+  const let kept = paired.execute(session);
+  require(kept && kept->instructions == 2 && state.registers[6] == 1,
+          "SC without an intervening store still succeeds");
+
+  // Stable watched code: exact overlap exits after the store commits; bytes
+  // between watched spans fall back to the exact check and stay clean.
+  const std::array code{
+      std::span<const std::byte>{f.backing.extra}.subspan(512, 16)};
+  constexpr std::array guarded{cpu::instruction_word{0xac620000},
+                               cpu::instruction_word{0x34040001}};
+  const let watched = build(guarded, 0x4300, true);
+  const let run = [&](std::byte *pointer) {
+    warm(pointer);
+    state.registers[3] = f.address(pointer).value;
+    state.registers[4] = 0;
+    return watched.execute(session, code, UINT64_MAX, 1, UINT64_MAX,
+                           mem::range_stability::stable);
+  };
+  const let hit = run(f.backing.extra.data() + 520);
+  require(hit && hit->instructions == 1 && hit->next_pc == 0x4304 &&
+              state.registers[4] == 0 &&
+              f.backing.extra[523] == std::byte{0x88},
+          "a native store into stable watched code exits after committing");
+  const let between = run(f.backing.extra.data() + 384);
+  require(between && between->instructions == 2 && state.registers[4] == 1,
+          "the watched hull only routes stores to the exact checked path");
+  const let outside = run(f.backing.extra.data() + 1024);
+  require(outside && outside->instructions == 2 && state.registers[4] == 1 &&
+              f.backing.extra[1027] == std::byte{0x88},
+          "unwatched stable stores continue natively");
+  // The watched hull edge is exact: a word ending on the first watched byte
+  // stays native, one covering it exits.
+  const std::array edge{
+      std::span<const std::byte>{f.backing.extra}.subspan(514, 16)};
+  const let at_edge = [&](std::byte *pointer) {
+    warm(pointer);
+    state.registers[3] = f.address(pointer).value;
+    state.registers[4] = 0;
+    return watched.execute(session, edge, UINT64_MAX, 1, UINT64_MAX,
+                           mem::range_stability::stable);
+  };
+  const let before_edge = at_edge(f.backing.extra.data() + 508);
+  const let covering = at_edge(f.backing.extra.data() + 512);
+  require(before_edge && before_edge->instructions == 2 && covering &&
+              covering->instructions == 1,
+          "the watched hull edge matches exact byte overlap");
+  const let gpr = f.registers.data() + 5 * 8;
+  const let state_write = run(const_cast<std::byte *>(gpr));
+  require(state_write && state_write->instructions == 1 &&
+              state.registers[4] == 0,
+          "a native store into architectural state exits after committing");
+
+  // Misaligned and revoked warm stores still reach the checked faults.
+  warm(target);
+  state.registers[3] = f.address(target + 1).value;
+  const let misaligned = stores.execute(session);
+  require(
+      !misaligned && misaligned.error().code == amd::error_code::memory_fault &&
+          misaligned.error().access.reason == mem::fault_reason::misaligned &&
+          misaligned.error().completed_instructions == 1,
+      "a warm misaligned native store raises the checked fault");
+  const let page_base =
+      f.address(target).value & ~std::uint64_t{mem::page_size - 1};
+  warm(target);
+  require(f.memory->protect({page_base}, mem::permission::read).has_value(),
+          "revoke write permission after warming");
+  state.registers[3] = f.address(target).value;
+  const let revoked = stores.execute(session);
+  require(!revoked && revoked.error().code == amd::error_code::memory_fault &&
+              revoked.error().access.reason == mem::fault_reason::permission &&
+              revoked.error().completed_instructions == 0,
+          "a revoked warm write entry cannot be reused natively");
+}
+
+// Writes to host pages outside RAM keep the external epoch contract.
+fn native_store_external() -> void {
+  namespace cpu = jit::mips64;
+  namespace amd = jit::amd64;
+  using backing_proofs::require;
+
+  struct outside {
+    alignas(jit::memory::page_size)
+        std::array<std::byte, jit::memory::page_size> page{};
+
+    static fn translate(void *context, jit::memory::virtual_address address,
+                         jit::memory::access_kind access,
+                         jit::memory::access_size size) noexcept
+        -> std::expected<jit::memory::translated_page, jit::memory::fault> {
+      if (access != jit::memory::access_kind::write)
+        return std::unexpected(jit::memory::fault{
+            address, jit::memory::fault_reason::unmapped, access, size});
+      return jit::memory::translated_page{
+          {0x40000000}, static_cast<outside *>(context)->page.data(), nullptr};
+    }
+  } host;
+
+  std::array<std::byte, jit::memory::page_size> ram{};
+  let space = jit::memory::address_space::create(ram, 1);
+  require(space.has_value(), "allocate external store memory");
+  let &memory = **space;
+  memory.set_translation(
+      &host, &outside::translate,
+      jit::memory::translation_effect::guest_state_preserving);
+  std::array<std::byte, 64 * 1024> scratch;
+  std::pmr::monotonic_buffer_resource arena{scratch.data(), scratch.size(),
+                                            std::pmr::null_memory_resource()};
+  constexpr std::array program{cpu::instruction_word{0xac620000},
+                               cpu::instruction_word{0xac620004}};
+  let translated = cpu::translate(program, {0x4000}, arena);
+  let compiler = amd::compiler::create();
+  require(translated.has_value() && compiler.has_value(),
+          "translate external stores");
+  let code = compiler->compile(*translated, arena);
+  require(code.has_value(), "compile external stores");
+  jit::mips64::state state{};
+  state.registers[2] = 0xa1b2c3d4;
+  state.registers[3] = 0x7000;
+  amd::compiled_block::execution_session session{state, memory};
+  const let epoch = memory.external_generation();
+  const let result = code->execute(session);
+  require(result && result->instructions == 2 &&
+              memory.external_generation() == epoch + 2 &&
+              host.page[4] == std::byte{0xa1} &&
+              host.page[7] == std::byte{0xd4},
+          "warm non-RAM host stores keep the checked external epoch");
+}
+
+// Callback backing may begin inside a RAM page; warm stores must version the
+// page they touch.
+fn native_store_shifted() -> void {
+  namespace cpu = jit::mips64;
+  namespace amd = jit::amd64;
+  namespace mem = jit::memory;
+  using backing_proofs::require;
+  alignas(mem::page_size) std::array<std::byte, 3 * mem::page_size> ram{};
+  const let shifted = [](void *context, mem::virtual_address address,
+                         mem::access_kind access,
+                         mem::access_size size) noexcept
+      -> std::expected<mem::translated_page, mem::fault> {
+    if (access != mem::access_kind::write)
+      return std::unexpected(
+          mem::fault{address, mem::fault_reason::unmapped, access, size});
+    return mem::translated_page{
+        {4}, static_cast<std::byte *>(context) + 4, nullptr};
+  };
+  let space = mem::address_space::create(ram, 1);
+  require(space.has_value(), "allocate shifted store memory");
+  let &memory = **space;
+  memory.set_translation(ram.data(), +shifted,
+                         mem::translation_effect::guest_state_preserving);
+  std::array<std::byte, 64 * 1024> scratch;
+  std::pmr::monotonic_buffer_resource arena{scratch.data(), scratch.size(),
+                                            std::pmr::null_memory_resource()};
+  constexpr std::array program{cpu::instruction_word{0xac620000},
+                               cpu::instruction_word{0xac620ffc}};
+  let translated = cpu::translate(program, {0x4000}, arena);
+  let compiler = amd::compiler::create();
+  require(translated.has_value() && compiler.has_value(),
+          "translate shifted stores");
+  let code = compiler->compile(*translated, arena);
+  require(code.has_value(), "compile shifted stores");
+  jit::mips64::state state{};
+  state.registers[2] = 0xa1b2c3d4;
+  state.registers[3] = 0x7000;
+  amd::compiled_block::execution_session session{state, memory};
+  const let first = memory.stamp(std::span{ram}.first(mem::page_size));
+  const let second =
+      memory.stamp(std::span{ram}.subspan(mem::page_size, mem::page_size));
+  const let before = std::pair{first.value(), second.value()};
+  const let result = code->execute(session);
+  require(result && result->instructions == 2 &&
+              first.value() == before.first + 1 &&
+              second.value() == before.second + 1 &&
+              ram[mem::page_size] == std::byte{0xa1},
+          "a shifted warm store versions the RAM page it writes");
+}
 } // namespace
 
 fn main() -> int {
@@ -1034,6 +1276,9 @@ fn main() -> int {
     snapshot_proofs::cross_page_block(true, policy);
   }
   native_state_alias();
+  native_store_paths();
+  native_store_external();
+  native_store_shifted();
   std::println("ownership: borrowed defaults, tracked CPU/DMA/alias writes, "
                "opaque and preserving effects, monitor/state ranges, mapping "
                "changes and fresh first execution passed");

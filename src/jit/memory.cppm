@@ -161,6 +161,24 @@ struct write_monitor {
   range_stability stability = range_stability::dynamic;
 };
 
+// Native RAM stores read this record directly. A store may bypass the checked
+// path only for a first-level write hit on a page-aligned RAM page, with no LL
+// reservation and outside the watched host range; it still bumps the page
+// write version. The address space owns and updates every field.
+struct native_store {
+  struct reservation {
+    std::byte *host = nullptr;
+    access_size size = access_size::word;
+  };
+
+  const cache_entry *cache = nullptr;
+  std::uintptr_t ram = 0;
+  std::uint64_t ram_bytes = 0;
+  std::uint64_t *versions = nullptr;
+  std::uintptr_t watched_begin = UINTPTR_MAX, watched_end = 0;
+  reservation linked{};
+};
+
 // While execution caches are active, tracked owners route every RAM write
 // through this space and keep executable non-RAM backing immutable. Borrowed
 // backing is rechecked between slices.
@@ -174,33 +192,41 @@ public:
     address_space &owner_;
     write_monitor *previous_;
     std::uintptr_t previous_begin_, previous_end_;
+    std::uintptr_t previous_watched_begin_, previous_watched_end_;
 
   public:
     inline monitoring_scope(address_space &owner,
                             write_monitor *monitor) noexcept
         : owner_(owner), previous_(std::exchange(owner.monitor_, monitor)),
           previous_begin_(owner.monitor_begin_),
-          previous_end_(owner.monitor_end_) {
+          previous_end_(owner.monitor_end_),
+          previous_watched_begin_(owner.store_.watched_begin),
+          previous_watched_end_(owner.store_.watched_end) {
       owner.monitor_begin_ = UINTPTR_MAX;
       owner.monitor_end_ = 0;
-      if (monitor && monitor->stability == range_stability::dynamic) {
-        owner.monitor_begin_ = 0;
-        owner.monitor_end_ = UINTPTR_MAX;
+      owner.store_.watched_begin = UINTPTR_MAX;
+      owner.store_.watched_end = 0;
+      if (!monitor)
+        return;
+      if (monitor->stability == range_stability::dynamic) {
+        owner.monitor_begin_ = owner.store_.watched_begin = 0;
+        owner.monitor_end_ = owner.store_.watched_end = UINTPTR_MAX;
+        return;
       }
-      if (monitor && monitor->stability == range_stability::stable)
-        for (const let range : monitor->ranges) {
-          if (range.empty())
-            continue;
-          const let begin = reinterpret_cast<std::uintptr_t>(range.data());
-          if (range.size() > UINTPTR_MAX - begin) {
-            owner.monitor_begin_ = 0;
-            owner.monitor_end_ = UINTPTR_MAX;
-            break;
-          }
-          owner.monitor_begin_ = std::min(owner.monitor_begin_, begin);
-          owner.monitor_end_ =
-              std::max(owner.monitor_end_, begin + range.size());
+      owner.watch(monitor->architectural_state);
+      for (const let range : monitor->ranges) {
+        if (range.empty())
+          continue;
+        const let begin = reinterpret_cast<std::uintptr_t>(range.data());
+        if (range.size() > UINTPTR_MAX - begin) {
+          owner.monitor_begin_ = owner.store_.watched_begin = 0;
+          owner.monitor_end_ = owner.store_.watched_end = UINTPTR_MAX;
+          break;
         }
+        owner.monitor_begin_ = std::min(owner.monitor_begin_, begin);
+        owner.monitor_end_ = std::max(owner.monitor_end_, begin + range.size());
+        owner.watch(range);
+      }
     }
 
     monitoring_scope(const monitoring_scope &) = delete;
@@ -210,6 +236,8 @@ public:
       owner_.monitor_ = previous_;
       owner_.monitor_begin_ = previous_begin_;
       owner_.monitor_end_ = previous_end_;
+      owner_.store_.watched_begin = previous_watched_begin_;
+      owner_.store_.watched_end = previous_watched_end_;
     }
   };
 
@@ -242,6 +270,12 @@ public:
 
   [[nodiscard]] inline fn read_cache() const noexcept -> const cache_entry * {
     return first_[static_cast<std::size_t>(access_kind::read)].data();
+  }
+
+  // Stable for the address space lifetime.
+  [[nodiscard]] inline fn store_state() const noexcept
+      -> const native_store * {
+    return &store_;
   }
 
   // Borrowed counters remain stable for the address space lifetime.
@@ -341,6 +375,12 @@ public:
       result->mappings_.reserve(mapping_capacity);
       result->write_versions_.resize(ram.size() / page_size +
                                      (ram.size() % page_size != 0));
+      let &store = result->store_;
+      store.cache =
+          result->first_[static_cast<std::size_t>(access_kind::write)].data();
+      store.ram = reinterpret_cast<std::uintptr_t>(ram.data());
+      store.ram_bytes = ram.size() / page_size * page_size;
+      store.versions = result->write_versions_.data();
       result->mapping_limit_ = mapping_capacity;
       return result;
     } catch (const std::bad_alloc &) {
@@ -502,8 +542,8 @@ public:
   }
 
   inline fn clear_reservation() noexcept -> void {
-    if (reservation_.host)
-      reservation_.host = nullptr;
+    if (store_.linked.host)
+      store_.linked.host = nullptr;
   }
 
   // One execution owner. External RAM writers must clear the reservation.
@@ -516,7 +556,7 @@ public:
     if (!host)
       return std::unexpected(host.error());
     const let value = decode<T, Order>(*host);
-    reservation_ = {*host, static_cast<access_size>(sizeof(T))};
+    store_.linked = {*host, static_cast<access_size>(sizeof(T))};
     return value;
   }
 
@@ -524,7 +564,7 @@ public:
   [[nodiscard]] fn store_conditional(virtual_address address, T value) noexcept
       -> std::expected<bool, fault> {
     static_assert(sizeof(T) == 4 || sizeof(T) == 8);
-    const let linked = reservation_;
+    const let linked = store_.linked;
     clear_reservation();
     const let host = ram_pointer<T, access_kind::write>(address);
     if (!host)
@@ -641,14 +681,9 @@ private:
   alignas(64)
       std::array<std::array<cache_entry, second_level_entries>, 3> second_{};
 
-  struct reservation {
-    std::byte *host = nullptr;
-    access_size size = access_size::word;
-  };
-
   write_monitor *monitor_ = nullptr;
   std::uintptr_t monitor_begin_ = 0, monitor_end_ = UINTPTR_MAX;
-  reservation reservation_;
+  native_store store_;
   std::span<std::byte> ram_;
   const backing_policy backing_;
   std::vector<std::uint64_t> write_versions_;
@@ -675,6 +710,19 @@ private:
   explicit address_space(std::span<std::byte> ram,
                          backing_policy backing) noexcept
       : ram_(ram), backing_(backing) {}
+
+  // Widens the native store hull by the part of range inside RAM; native
+  // stores never touch other host memory.
+  inline fn watch(std::span<const std::byte> range) noexcept -> void {
+    const let begin = reinterpret_cast<std::uintptr_t>(range.data());
+    const let end =
+        range.size() > UINTPTR_MAX - begin ? UINTPTR_MAX : begin + range.size();
+    if (range.empty() || end <= store_.ram ||
+        begin >= store_.ram + store_.ram_bytes)
+      return;
+    store_.watched_begin = std::min(store_.watched_begin, begin);
+    store_.watched_end = std::max(store_.watched_end, end);
+  }
 
   inline fn external_effect() noexcept -> void {
     external_generation_++;

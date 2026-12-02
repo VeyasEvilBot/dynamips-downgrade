@@ -116,6 +116,7 @@ class compiled_block {
     mips64::cop1_state *const cop1;
     memory::write_monitor writes{};
     const memory::cache_entry *const read_cache = nullptr;
+    const memory::native_store *const store = nullptr;
     std::uint32_t executed_slots = 0;
     std::uint32_t instruction_base = 0;
     std::uint32_t effect_prefix = 0;
@@ -144,7 +145,13 @@ public:
                       memory::address_space &memory, mips64::cop0_state *cop0,
                       mips64::hilo_state *hilo,
                       mips64::cop1_state *cop1) noexcept
-        : context_{&memory, cop0, hilo, cop1, {}, memory.read_cache()},
+        : context_{&memory,
+                   cop0,
+                   hilo,
+                   cop1,
+                   {},
+                   memory.read_cache(),
+                   memory.store_state()},
           state_(state) {
       context_.writes.architectural_state = std::as_bytes(state);
       context_.writes.context = &context_;
@@ -1155,6 +1162,142 @@ public:
             return error;
           return asmjit::kErrorOk;
         };
+        // Mirrors address_space::store<T> for the native_store contract;
+        // every other case reaches the checked helper through slow.
+        const let cached_write =
+            [&](asmjit::x86::Gp address, asmjit::x86::Gp value,
+                std::uint32_t bytes,
+                decltype(output.newLabel()) slow) -> asmjit::Error {
+          const let store = output.newUIntPtr();
+          const let index = output.newUInt64();
+          const let tag = output.newUInt64();
+          const let host = output.newUIntPtr();
+          const let page = output.newUInt64();
+          const let end = output.newUIntPtr();
+          const let data = output.newUInt64();
+          const let unwatched = output.newLabel();
+          if (errors.code)
+            return errors.code;
+          const let field = [&](std::size_t offset) {
+            return asmjit::x86::Mem{store, static_cast<std::int32_t>(offset),
+                                    8};
+          };
+          if (bytes > 1) {
+            if (const let error = output.test(address, asmjit::Imm{bytes - 1}))
+              return error;
+            if (const let error = output.jnz(slow))
+              return error;
+          }
+          if (const let error = output.mov(
+                  store,
+                  asmjit::x86::Mem{
+                      context,
+                      offsetof(compiled_block::execution_context, store), 8}))
+            return error;
+          if (const let error = output.mov(index, address))
+            return error;
+          if (const let error = output.shr(index, 12))
+            return error;
+          if (const let error = output.and_(
+                  index, memory::address_space::first_level_entries - 1))
+            return error;
+          if (const let error = output.shl(index, 4))
+            return error;
+          if (const let error = output.add(
+                  index, field(offsetof(memory::native_store, cache))))
+            return error;
+          if (const let error = output.mov(tag, address))
+            return error;
+          if (const let error = output.and_(tag, asmjit::Imm{-4096}))
+            return error;
+          if (const let error = output.or_(tag, 1))
+            return error;
+          if (const let error = output.cmp(
+                  tag, asmjit::x86::Mem{index,
+                                        offsetof(memory::cache_entry, tag), 8}))
+            return error;
+          if (const let error = output.jne(slow))
+            return error;
+          if (const let error = output.cmp(
+                  asmjit::x86::Mem{
+                      store,
+                      offsetof(memory::native_store, linked) +
+                          offsetof(memory::native_store::reservation, host),
+                      8},
+                  0))
+            return error;
+          if (const let error = output.jne(slow))
+            return error;
+          if (const let error = output.mov(
+                  host,
+                  asmjit::x86::Mem{
+                      index, offsetof(memory::cache_entry, host_page), 8}))
+            return error;
+          if (const let error = output.mov(page, host))
+            return error;
+          if (const let error =
+                  output.sub(page, field(offsetof(memory::native_store, ram))))
+            return error;
+          // Callback backing may start inside a RAM page; then one store
+          // could touch a page other than the version it bumps.
+          if (const let error = output.test(page, memory::page_size - 1))
+            return error;
+          if (const let error = output.jnz(slow))
+            return error;
+          if (const let error = output.cmp(
+                  page, field(offsetof(memory::native_store, ram_bytes))))
+            return error;
+          if (const let error = output.jae(slow))
+            return error;
+          if (const let error = output.mov(end, address))
+            return error;
+          if (const let error = output.and_(end, memory::page_size - 1))
+            return error;
+          if (const let error = output.add(host, end))
+            return error;
+          if (const let error = output.lea(
+                  end,
+                  asmjit::x86::Mem{host, static_cast<std::int32_t>(bytes)}))
+            return error;
+          if (const let error = output.cmp(
+                  end, field(offsetof(memory::native_store, watched_begin))))
+            return error;
+          if (const let error = output.jbe(unwatched))
+            return error;
+          if (const let error = output.cmp(
+                  host, field(offsetof(memory::native_store, watched_end))))
+            return error;
+          if (const let error = output.jb(slow))
+            return error;
+          if (const let error = output.bind(unwatched))
+            return error;
+          if (const let error = output.mov(data, value))
+            return error;
+          const asmjit::x86::Mem target{host, 0, bytes};
+          if (bytes == 8) {
+            if (const let error = output.bswap(data))
+              return error;
+            if (const let error = output.mov(target, data))
+              return error;
+          } else if (bytes == 4) {
+            if (const let error = output.bswap(data.r32()))
+              return error;
+            if (const let error = output.mov(target, data.r32()))
+              return error;
+          } else if (bytes == 2) {
+            if (const let error = output.ror(data.r16(), 8))
+              return error;
+            if (const let error = output.mov(target, data.r16()))
+              return error;
+          } else if (const let error = output.mov(target, data.r8()))
+            return error;
+          if (const let error = output.shr(page, 12))
+            return error;
+          if (const let error = output.mov(
+                  host, field(offsetof(memory::native_store, versions))))
+            return error;
+          return output.inc(asmjit::x86::Mem{host, page, 3, 0, 8});
+        };
         const let check_memory = [&](const ir::node &node) -> asmjit::Error {
           const let success = output.newLabel();
           if (errors.code)
@@ -1516,6 +1659,10 @@ public:
             asmjit::Error status;
             const bool fast_load = ir::produces_value(node.op) &&
                                    node.op != ir::opcode::load_linked32;
+            const bool fast_store = node.op == ir::opcode::store8 ||
+                                    node.op == ir::opcode::store16 ||
+                                    node.op == ir::opcode::store32 ||
+                                    node.op == ir::opcode::store64;
             const let loaded = output.newLabel();
             if (errors.code)
               return failure(errors.code, i);
@@ -1576,6 +1723,23 @@ public:
               const let value = operand(node.data.inputs.right);
               if (!value)
                 return failure(value.error(), i);
+              if (fast_store) {
+                const std::uint32_t bytes =
+                    node.op == ir::opcode::store8    ? 1u
+                    : node.op == ir::opcode::store16 ? 2u
+                    : node.op == ir::opcode::store32 ? 4u
+                                                     : 8u;
+                const let slow = output.newLabel();
+                if (errors.code)
+                  return failure(errors.code, i);
+                if (const let error =
+                        cached_write(*address, *value, bytes, slow))
+                  return failure(error, i);
+                if (const let error = output.jmp(loaded))
+                  return failure(error, i);
+                if (const let error = output.bind(slow))
+                  return failure(error, i);
+              }
               const let target =
                   node.op == ir::opcode::store64_left
                       ? &compiled_block::store_merge<std::uint64_t, false>
@@ -1608,7 +1772,7 @@ public:
             memory_instruction = true;
             if (const let emitted = check_memory(node))
               return failure(emitted, i);
-            if (fast_load)
+            if (fast_load || fast_store)
               if (const let error = output.bind(loaded))
                 return failure(error, i);
             continue;
