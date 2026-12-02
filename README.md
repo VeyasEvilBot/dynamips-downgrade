@@ -62,6 +62,14 @@ delivery, other platforms and the I/O controller remain unvalidated. Erased, unf
 bootflash still produces a filesystem warning at startup. Cisco images are not
 distributed here.
 
+The standalone boot runner also supports C3600 chassis selection for the
+3620, 3640 and 3660. These models expose the chassis EEPROM and FPGA,
+GT64010 or GT64120 PCI configuration, and an NS16552 console and AUX port.
+The 3620 IOS 12.2(26c), 3640 IOS 12.4(25d) and 3660 IOS 12.4(15)T14
+images each reach the console and answer `show version`. The C3600 uses
+in-memory bootflash and NVRAM. Network modules, NIO endpoints and C3600
+support in the C and Go embedding APIs remain future work.
+
 | Area | Implemented in the new core | Remaining limits |
 | --- | --- | --- |
 | CPU/JIT | MIPS64 integer operations including traps and overflow-checked ADD/SUB, branches and delay slots, HI/LO, CP0, LL/SC, COP1 bit, register and memory transfers | No full floating-point implementation |
@@ -149,7 +157,14 @@ the development configuration available for clangd. ELF images are also
 accepted. The C7200 ROM is built into the executable; `--rom` overrides it. `--stop-at-handoff` stops before kernel execution; `--budget N` limits
 execution for diagnosis. Without a budget it runs until a stop or failure.
 Use `run:ios:dev` to run the current development configuration instead.
-`c7200-boot` and `run:c7200` remain diagnostic compatibility entry points;
+`c7200-boot` and `run:c7200` remain diagnostic compatibility entry points.
+Select a C3600 chassis in the standalone boot runner with `--platform c3600`
+and `--chassis 3620`, `--chassis 3640`, or `--chassis 3660`. For example:
+
+```sh
+mise run run:c7200 -- --platform c3600 --chassis 3640 --stdio --ios /path/to/c3640-ios.bin
+```
+
 `jit-playground` is a development fixture. The legacy `dynamips` executable
 retains its existing behavior.
 

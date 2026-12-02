@@ -209,6 +209,26 @@ fn empty_sockets() -> void {
               f.read(0x1e) == 2,
           "reset restores socket and timing defaults");
 }
+fn c3660_io_lanes() -> void {
+  dev::clpd6729 socket{{0x100000000ULL}, 0x4400,
+                       dev::pci_io_lane_order::sequential};
+  const let function = socket.configuration(0, 20);
+  function.write(function.context, 4, 1);
+  let &ports = *socket.descriptor().endpoint;
+  const let access = [](std::uint64_t address) {
+    return mem::device_access{{address}, std::endian::little,
+                              mem::access_size::byte};
+  };
+  require(ports.write(ports.context, access(0x100004400ULL), 0x17)
+                  .has_value() &&
+              value_equals(ports.read(ports.context, access(0x100004400ULL)),
+                           0x17) &&
+              value_equals(ports.read(ports.context, access(0x100004401ULL)),
+                           0x80) &&
+              !ports.read(ports.context, access(0x100004402ULL)),
+          "C3660 accesses the index and data ports through sequential lanes");
+}
+
 fn collisions() -> void {
   dev::clpd6729 socket;
   dev::gt64120 controller{{0x14000000}};
@@ -233,6 +253,7 @@ fn main() -> int {
   configuration();
   collisions();
   empty_sockets();
+  c3660_io_lanes();
   std::println("PCMCIA: PCI routing, BARs, empty sockets, register state and "
                "reset passed");
 }

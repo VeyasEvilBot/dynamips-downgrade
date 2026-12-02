@@ -29,6 +29,7 @@ import devices.rom_services;
 import machine.firmware;
 import machine.core;
 import machine.c7200_router;
+import machine.c3600_router;
 import jit.memory;
 import jit.dispatch;
 import jit.amd64;
@@ -88,8 +89,9 @@ fn flush_output(Drain &&drain,
 }
 
 // Without a transport, console output goes to stdout unless discarded.
+template <typename Console>
 fn flush_consoles(dynamips::devices::rom_services &services,
-                    dynamips::devices::c7200_iofpga &io,
+                    Console &io,
                     dynamips::host::console_transport *transport = nullptr,
                     bool *blocked = nullptr, bool discard = false)
     -> std::expected<void, std::error_code> {
@@ -112,9 +114,10 @@ fn flush_consoles(dynamips::devices::rom_services &services,
 // Service boundaries own all host I/O. Pending bytes stay in their source FIFO
 // until the transport accepts them; slow readers suspend guest execution.
 // Idle host polling is capped at 1 kHz; pending output bypasses that cadence.
+template <typename Console>
 fn service_console(dynamips::host::console_transport &transport,
                      dynamips::devices::rom_services &services,
-                     dynamips::devices::c7200_iofpga &io,
+                     Console &io,
                      std::chrono::steady_clock::time_point &next_poll)
     -> std::expected<bool, std::error_code> {
   for (;;) {
@@ -149,18 +152,24 @@ using dynamips::boot::flush_consoles;
 using dynamips::boot::slice_blocks;
 using dynamips::boot::service_console;
 
-fn dump_cpu(machine::instance &board, dynamips::devices::c7200_iofpga &io,
-              std::optional<std::uint64_t> fault_pc = {}) -> void {
-  const let &cpu = board.cpu();
-  const let code_pc = fault_pc.value_or(cpu.pc.value);
-  std::println(stderr, "CPU PC={:#x} EPC={:#x} code PC={:#x}", cpu.pc.value,
-               cpu.cop0.registers[14], code_pc);
+fn dump_console(dynamips::devices::c7200_iofpga &io) -> void {
   let &uart = *io.descriptor().endpoint;
   const let status = uart.read(
       uart.context,
       {{0x1e84042c}, std::endian::big, jit::memory::access_size::byte});
   if (status)
     std::println(stderr, "UART ISR={:#x}", *status);
+}
+
+fn dump_console(let &) -> void {}
+
+fn dump_cpu(machine::instance &board, let &io,
+              std::optional<std::uint64_t> fault_pc = {}) -> void {
+  const let &cpu = board.cpu();
+  const let code_pc = fault_pc.value_or(cpu.pc.value);
+  std::println(stderr, "CPU PC={:#x} EPC={:#x} code PC={:#x}", cpu.pc.value,
+               cpu.cop0.registers[14], code_pc);
+  dump_console(io);
   std::println(stderr,
                "Stop Status={:#x} Cause={:#x} Count={:#x} Compare={:#x}",
                cpu.cop0.registers[12], cpu.cop0.registers[13],
@@ -175,23 +184,17 @@ fn dump_cpu(machine::instance &board, dynamips::devices::c7200_iofpga &io,
   }
 }
 
-fn run(const char *rom_path, const char *ios_path,
-         std::optional<std::uint64_t> budget, bool dump_ir,
-         bool stop_at_handoff, std::optional<std::string_view> console_path,
-         bool dump_state, bool stdio_console) -> int {
-  let router = dynamips::c7200::router::create(
-      {.image = ios_path,
-       .rom = rom_path,
-       .boot = stop_at_handoff ? machine::boot_mode::handoff
-                               : machine::boot_mode::run});
+fn run_router(let &router, const char *rom_path, const char *ios_path,
+              std::optional<std::uint64_t> budget, bool dump_ir,
+              std::optional<std::string_view> console_path, bool dump_state,
+              bool stdio_console) -> int {
   if (!router) {
-    std::println(stderr, "boot: {}",
-                 dynamips::c7200::describe(router.error(), rom_path, ios_path));
+    std::println(stderr, "boot: {}", describe(router.error(), rom_path, ios_path));
     return 1;
   }
   let &services = (*router)->services();
   let &io = (*router)->io();
-  let *board = &(*router)->board();
+  machine::instance *board = &(*router)->board();
   const bool ios = (*router)->has_ios();
   std::unique_ptr<dynamips::host::console_transport> transport;
   if (console_path || stdio_console) {
@@ -226,7 +229,7 @@ fn run(const char *rom_path, const char *ios_path,
       if (!transport->connected())
         continue;
     }
-    const let result = board->run_slice(
+    const let result = (*router)->run_slice(
         budget ? *budget - executed : std::numeric_limits<std::uint64_t>::max(),
         slice_blocks, dump_ir);
     if (transport) {
@@ -324,6 +327,8 @@ struct options {
   std::optional<std::string_view> console_path;
   bool dump_state = false;
   bool stdio_console = false;
+  std::string_view platform = "c7200";
+  std::string_view chassis{};
 };
 
 fn run(const options &config) -> int {
@@ -333,9 +338,37 @@ fn run(const options &config) -> int {
                    "boot: stdio and socket consoles are mutually exclusive");
       return 1;
     }
-    return ::run(config.rom, config.ios, config.budget, config.dump_ir,
-                 config.stop_at_handoff, config.console_path, config.dump_state,
-                 config.stdio_console);
+    const let mode = config.stop_at_handoff ? machine::boot_mode::handoff
+                                            : machine::boot_mode::run;
+    if (config.platform == "c3600") {
+      using c3600::chassis;
+      chassis model;
+      if (config.chassis == "3620")
+        model = chassis::c3620;
+      else if (config.chassis.empty() || config.chassis == "3640")
+        model = chassis::c3640;
+      else if (config.chassis == "3660")
+        model = chassis::c3660;
+      else {
+        std::println(stderr, "boot: invalid C3600 chassis: {}", config.chassis);
+        return 1;
+      }
+      let router = c3600::router::create(
+          {.image = config.ios, .rom = config.rom, .model = model, .boot = mode});
+      return run_router(router, config.rom, config.ios, config.budget,
+                        config.dump_ir, config.console_path, config.dump_state,
+                        config.stdio_console);
+    }
+    if (config.platform != "c7200" || !config.chassis.empty()) {
+      std::println(stderr, "boot: invalid platform or chassis: {} {}",
+                   config.platform, config.chassis);
+      return 1;
+    }
+    let router = c7200::router::create(
+        {.image = config.ios, .rom = config.rom, .boot = mode});
+    return run_router(router, config.rom, config.ios, config.budget,
+                      config.dump_ir, config.console_path, config.dump_state,
+                      config.stdio_console);
   } catch (const std::exception &error) {
     std::println(stderr, "boot: {}", error.what());
     return 1;

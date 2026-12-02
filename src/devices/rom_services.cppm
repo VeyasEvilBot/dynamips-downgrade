@@ -36,6 +36,7 @@ struct rom_boot_info {
   std::uint32_t rom_megabytes = 0;
   std::uint32_t nvram_kibibytes = 0;
   std::uint32_t iomem_megabytes = 0;
+  std::uint16_t smart_init_iomem = 0;
 };
 
 enum class rom_output : std::uint8_t { console, log };
@@ -195,6 +196,9 @@ private:
       break;
     case 0x2c:
       value = self.boot_.elf_machine_id;
+      break;
+    case 0x48:
+      value = self.boot_.smart_init_iomem;
       break;
     case 0x54:
       value = self.variable_position_ < self.variable_buffer_.size()

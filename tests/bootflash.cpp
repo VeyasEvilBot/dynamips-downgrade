@@ -10,6 +10,7 @@
 #include <vector>
 #include <dynamips/macros.h>
 import devices.bootflash;
+import devices.c3600_iofpga;
 import jit.memory;
 import jit.devices;
 
@@ -53,8 +54,11 @@ struct fixture {
 fn identity_and_lanes() -> void {
   fixture f;
   require(f.read() == 0xffffffff, "erased array reads all ones");
+  f.write(0, 0xc3c3c3c3);
+  require(f.read() == 0xffffffff, "the IOS RAM probe leaves flash unchanged");
   f.write(0, 0x90909090);
-  require(f.read() == 0x89898989 && f.read(4) == 0xa0a0a0a0,
+  require(f.read() == 0x89898989 && f.read(4) == 0xa0a0a0a0 &&
+              f.read(8) == 0 && f.read(12) == 0,
           "four Intel28F016SA byte lanes expose their own manufacturer and "
           "device IDs");
   require(f.read(0, mem::access_size::doubleword) == 0x89898989a0a0a0a0ULL,
@@ -107,6 +111,30 @@ fn program_and_status() -> void {
   f.chip.reset();
   require(f.read(0x300) == 0x44332211,
           "little-endian program payload selects the matching physical lanes");
+}
+fn c3600_programming_voltage() -> void {
+  fixture f;
+  dynamips::devices::c3600_iofpga fpga{{0x1e800000}, 0, {}, f.chip};
+  const let device = fpga.descriptor();
+  let &endpoint = *device.endpoint;
+  constexpr mem::device_access control{
+      {0x1e800008}, std::endian::big, mem::access_size::byte};
+
+  require(endpoint.write(endpoint.context, control, 0xfb).has_value(),
+          "disable programming voltage through the C3600 FPGA");
+  f.write(0, 0x40404040);
+  f.write(0x100, 0x12345678);
+  require(f.read() == 0x98989898,
+          "programming with voltage disabled sets program and voltage errors");
+  f.chip.reset();
+  require(f.read(0x100) == 0xffffffff, "protected flash remains erased");
+
+  device.lifecycle.reset(device.lifecycle.context);
+  f.write(0, 0x40404040);
+  f.write(0x100, 0x12345678);
+  f.chip.reset();
+  require(f.read(0x100) == 0x12345678,
+          "C3600 FPGA reset restores programming voltage");
 }
 fn erase_and_failures() -> void {
   fixture f;
@@ -162,6 +190,7 @@ fn main() -> int {
   identity_and_lanes();
   program_and_status();
   erase_and_failures();
+  c3600_programming_voltage();
   std::println("bootflash: Intel IDs, lane state, program/erase, sticky "
                "status, reset and bounds passed");
 }

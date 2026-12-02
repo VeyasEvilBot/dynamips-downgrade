@@ -30,6 +30,8 @@ import devices.rom_services;
 import machine.firmware;
 import machine.core;
 import machine.c7200;
+import machine.c3600_router;
+import jit.execution;
 import host_memory;
 import native_fd;
 import jit.memory;
@@ -1005,6 +1007,112 @@ fn rom_service_queues() -> bool {
   return true;
 }
 
+fn c3600_chassis() -> bool {
+  namespace c3600 = dynamips::c3600;
+  fixture ios;
+  constexpr std::array words{0x3414c0deu, 0u};
+  struct chassis_case {
+    c3600::chassis model;
+    std::uint32_t prid, galileo;
+    std::uint16_t elf_id;
+    std::uint8_t fpga_id;
+  };
+  constexpr std::array cases{
+      chassis_case{c3600::chassis::c3620, 0x2112, 0x014611ab, 0x1e, 0x80},
+      chassis_case{c3600::chassis::c3640, 0x2112, 0x014611ab, 0x1e, 0},
+      chassis_case{c3600::chassis::c3660, 0x2812, 0x462011ab, 0x34, 0x60}};
+  for (const let &item : cases) {
+    if (!write_elf(ios, 0x80008000, words, 0x80009000, item.elf_id))
+      return false;
+    let router = c3600::router::create({.image = ios.path,
+                                         .model = item.model,
+                                         .ram_megabytes = 16,
+                                         .boot = machine::boot_mode::handoff});
+    if (!check(router.has_value(), "create C3600 chassis"))
+      return false;
+    let &board = (*router)->board();
+    let &memory = board.memory();
+    if (!check(
+            board.cpu().cop0.registers[15] == item.prid &&
+                value_equals(memory.load<std::uint32_t>({0xffffffffb600002c}),
+                             item.elf_id) &&
+                value_equals(memory.load<std::uint8_t>({0xffffffffbe830000}),
+                             item.fpga_id) &&
+                value_equals(memory.load<std::uint16_t>({0xffffffffbe810006}),
+                             0xffff) &&
+                !memory.load<std::uint16_t>({0xffffffffbe800016}) &&
+                memory.store<std::uint32_t>({0xffffffffb4000cf8},
+                                            0x00000080).has_value() &&
+                value_equals(memory.load<std::uint32_t>({0xffffffffb4000cfc}),
+                             std::byteswap(item.galileo)),
+            "C3600 CPU, ROM platform ID, FPGA and PCI identity match chassis"))
+      return false;
+    if (item.model == c3600::chassis::c3660) {
+      if (!check(
+              memory.store<std::uint32_t>({0xffffffffb4000cf0}, 0x00100080)
+                  .has_value() &&
+                  value_equals(
+                      memory.load<std::uint32_t>({0xffffffffb4000cf4}),
+                      std::byteswap(0x00241011u)) &&
+                  memory.store<std::uint32_t>({0xffffffffb4000028}, 0x80010000)
+                      .has_value() &&
+                  value_equals(
+                      memory.load<std::uint32_t>({0xffffffffb4000028}),
+                      0x80010000),
+              "C3660 exposes DEC21152 routing and GT64120 chip-select setup"))
+        return false;
+    } else if (!check(!memory.load<std::uint32_t>({0xffffffffb4000cf0}),
+                      "GT64010 has a single PCI root")) {
+      return false;
+    }
+    const let boot = (*router)->run_slice(4096, 4096);
+    if (!check(boot && boot->reason == jit::stop_reason::handoff,
+               "built-in ROM reaches C3600 IOS handoff"))
+      return false;
+
+    constexpr std::uint64_t uart = 0xffffffffbe840000ULL;
+    constexpr std::uint64_t irq = 1u << (8 + 5);
+    const std::array input{std::byte{'R'}};
+    let &io = (*router)->io();
+    if (!check(memory.store<std::uint8_t>({uart + 8}, 1).has_value() &&
+                   io.receive(input) == input.size() &&
+                   (board.cpu().cop0.registers[13] & irq) != 0 &&
+                   value_equals(memory.load<std::uint8_t>({uart + 16}), 4) &&
+                   value_equals(memory.load<std::uint8_t>({uart}), 'R') &&
+                   (board.cpu().cop0.registers[13] & irq) == 0 &&
+                   value_equals(memory.load<std::uint8_t>({uart + 16}), 1) &&
+                   memory.store<std::uint8_t>({uart}, 'T').has_value(),
+               "C3600 DUART delivers receive data and acknowledges its IRQ"))
+      return false;
+    const let paused = io.drain(false, [](std::span<const std::byte>) noexcept
+                                    -> std::expected<std::size_t, int> {
+      return 0;
+    });
+    const let drained = io.drain(false, [](std::span<const std::byte> bytes) noexcept
+                                     -> std::expected<std::size_t, int> {
+      if (bytes.size() != 1 || bytes.front() != std::byte{'T'})
+        return std::unexpected(1);
+      return 1;
+    });
+    if (!check(value_equals(paused, 0) && value_equals(drained, 1),
+               "C3600 DUART retains output through host backpressure"))
+      return false;
+  }
+  const let mismatch = c3600::router::create(
+      {.image = ios.path, .model = c3600::chassis::c3620});
+  if (!check(!mismatch && std::get_if<firmware::error>(&mismatch.error().cause) &&
+                 std::get<firmware::error>(mismatch.error().cause).code ==
+                     firmware::error_code::unsupported_format,
+             "reject an IOS ELF machine ID from another C3600 family"))
+    return false;
+  const let invalid = c3600::router::create(
+      {.model = static_cast<c3600::chassis>(7200)});
+  return check(!invalid && std::get_if<c3600::router_issue>(&invalid.error().cause) &&
+                   std::get<c3600::router_issue>(invalid.error().cause) ==
+                       c3600::router_issue::invalid_chassis,
+               "reject unsupported C3600 chassis");
+}
+
 fn real_rom(const char *path) -> bool {
   let rom_image = firmware::image::read(path);
   if (!check(rom_image.has_value(), "load bundled real MIPS ROM"))
@@ -1187,7 +1295,8 @@ fn main(int argc, char **argv) -> int {
     if (argc != 2)
       return 1;
     if (!rom_contract() || !composition() || !archive_contract() ||
-        !byte_memory_contract() || !rom_service_queues() || !real_rom(argv[1]))
+        !byte_memory_contract() || !rom_service_queues() || !c3600_chassis() ||
+        !real_rom(argv[1]))
       return 1;
     std::println("machine: ELF loading, chassis composition, ROM protection, "
                  "reset and real C7200 boot boundary passed");

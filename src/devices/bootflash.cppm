@@ -26,6 +26,9 @@ public:
   fn operator=(const bootflash &) -> bootflash & = delete;
 
   fn reset() noexcept -> void { chips_ = {}; }
+  fn set_write_enabled(bool enabled) noexcept -> void {
+    write_enabled_ = enabled;
+  }
   fn descriptor() noexcept -> jit::devices::descriptor {
     using jit::devices::widths;
     return {&endpoint_,
@@ -49,6 +52,7 @@ private:
   jit::memory::physical_address base_;
   std::span<std::byte> bytes_;
   std::array<chip, 4> chips_{};
+  bool write_enabled_ = true;
   jit::memory::device endpoint_;
 
   fn region(jit::memory::device_access access) const noexcept
@@ -75,7 +79,7 @@ private:
         return 0x89;
       if (offset / 4 == 1)
         return 0xa0;
-      return std::unexpected(jit::memory::device_error::bus);
+      return 0; // 28F016SA drives zero at other identifier addresses.
     default:
       return current.status;
     }
@@ -84,11 +88,15 @@ private:
       -> std::expected<void, jit::memory::device_error> {
     let &current = chips_[offset & 3];
     if (current.state == mode::program) {
+      current.state = mode::status;
+      if (!write_enabled_) {
+        current.status |= 0x18;
+        return {};
+      }
       const let old = std::to_integer<std::uint8_t>(bytes_[offset]);
       if ((old & value) != value)
         current.status |= 0x10;
       bytes_[offset] = static_cast<std::byte>(old & value);
-      current.state = mode::status;
       return {};
     }
     if (current.state == mode::erase) {
@@ -97,6 +105,10 @@ private:
         current.status |= 0x30;
         return std::unexpected(jit::memory::device_error::bus);
       }
+      if (!write_enabled_) {
+        current.status |= 0x28;
+        return {};
+      }
       const let block = offset & ~(block_size - 1);
       for (std::size_t position = block + (offset & 3);
            position < block + block_size; position += 4)
@@ -104,6 +116,11 @@ private:
       return {};
     }
     switch (value) {
+    case 0xc3:
+      // IOS probes for RAM with this pattern. The command latch ignores it.
+      if (current.state == mode::array)
+        return {};
+      return std::unexpected(jit::memory::device_error::bus);
     case 0xff:
       current.state = mode::array;
       return {};

@@ -229,7 +229,7 @@ target("machine-core")
     add_includedirs("include")
     add_deps("jit-core", { public = true })
     add_packages("libelf", "minizip", { public = true })
-    add_files("src/machine/*.cppm", "src/devices/rom_services.cppm", "src/devices/byte_memory.cppm", "src/devices/c7200_midplane.cppm", "src/devices/c7200_iofpga.cppm", "src/devices/c7200_environment.cppm", "src/devices/serial_eeprom.cppm", "src/devices/ds1620.cppm", "src/devices/clpd6729.cppm", "src/devices/bootflash.cppm", "src/devices/gt64120.cppm", "src/devices/nvram_filesystem.cppm", { public = true })
+    add_files("src/machine/*.cppm", "src/devices/rom_services.cppm", "src/devices/byte_memory.cppm", "src/devices/c7200_midplane.cppm", "src/devices/c7200_iofpga.cppm", "src/devices/c7200_environment.cppm", "src/devices/serial_eeprom.cppm", "src/devices/ds1620.cppm", "src/devices/clpd6729.cppm", "src/devices/bootflash.cppm", "src/devices/gt64120.cppm", "src/devices/nvram_filesystem.cppm", "src/devices/ns16552.cppm", "src/devices/c3600_iofpga.cppm", { public = true })
 target_end()
 
 target("boot-application")

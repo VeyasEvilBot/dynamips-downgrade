@@ -10,13 +10,18 @@ import jit.memory;
 import devices.gt64120;
 
 export namespace dynamips::devices {
+enum class pci_io_lane_order { sequential, reversed };
+
 // Two empty sockets. Configuration is retained, but card memory and IRQ wiring
 // require actual card/device implementations.
 class clpd6729 {
 public:
   explicit clpd6729(
-      jit::memory::physical_address base = {0x100000000ULL}) noexcept
-      : base_(base), endpoint_{this, read, write} {
+      jit::memory::physical_address base = {0x100000000ULL},
+      std::uint32_t io_base = 0,
+      pci_io_lane_order lanes = pci_io_lane_order::reversed) noexcept
+      : base_(base), initial_io_base_(io_base), lanes_(lanes),
+        endpoint_{this, read, write} {
     reset();
   }
 
@@ -28,7 +33,7 @@ public:
     extended_ = {};
     index_ = 0;
     command_ = 0x80;
-    io_base_ = 0;
+    io_base_ = initial_io_base_;
     bar_probe_ = false;
     interrupt_line_ = 0;
     identification_high_ = true;
@@ -51,7 +56,11 @@ public:
              nullptr}};
   }
   fn configuration() noexcept -> pci_function {
-    return {0, 2, 16, 0, this, config_read, config_write};
+    return configuration(2, 16);
+  }
+  fn configuration(std::uint8_t bus, std::uint8_t device) noexcept
+      -> pci_function {
+    return {0, bus, device, 0, this, config_read, config_write};
   }
 
 private:
@@ -60,6 +69,8 @@ private:
   std::array<std::array<std::uint8_t, 64>, 2> extended_{};
   std::uint8_t index_ = 0, interrupt_line_ = 0;
   std::uint16_t command_ = 0x80;
+  std::uint32_t initial_io_base_;
+  pci_io_lane_order lanes_;
   std::uint32_t io_base_ = 0;
   bool bar_probe_ = false, identification_high_ = true;
   jit::memory::device endpoint_;
@@ -199,18 +210,20 @@ private:
         static_cast<std::uint8_t>(value & mask);
     return {};
   }
+  enum class io_port { index, data };
+
   fn port(jit::memory::device_access access) const noexcept
-      -> std::expected<unsigned, jit::memory::device_error> {
+      -> std::expected<io_port, jit::memory::device_error> {
     if (access.size != jit::memory::access_size::byte)
       return std::unexpected(jit::memory::device_error::unsupported_size);
-    if (bar_probe_ || !(command_ & 1) || access.address.value < base_.value ||
-        access.address.value - base_.value >= 0x1000)
+    if (bar_probe_ || !(command_ & 1) || access.address.value < base_.value)
       return std::unexpected(jit::memory::device_error::bus);
-    const let logical = (access.address.value - base_.value) ^ 3;
+    const let offset = access.address.value - base_.value;
+    const let logical = lanes_ == pci_io_lane_order::reversed ? offset ^ 3 : offset;
     if (logical == io_base_)
-      return 0;
+      return io_port::index;
     if (logical == std::uint64_t{io_base_} + 1)
-      return 1;
+      return io_port::data;
     return std::unexpected(jit::memory::device_error::bus);
   }
 
@@ -220,10 +233,9 @@ private:
     const let selected = self.port(access);
     if (!selected)
       return std::unexpected(selected.error());
-    return *selected == 0
-               ? std::expected<std::uint64_t,
-                               jit::memory::device_error>{self.index_}
-               : self.register_read();
+    if (*selected == io_port::data)
+      return self.register_read();
+    return self.index_;
   }
 
   static fn write(void *context, jit::memory::device_access access,
@@ -233,11 +245,10 @@ private:
     const let selected = self.port(access);
     if (!selected)
       return std::unexpected(selected.error());
-    if (*selected == 0) {
-      self.index_ = static_cast<std::uint8_t>(value);
-      return {};
-    }
-    return self.register_write(static_cast<std::uint8_t>(value));
+    if (*selected == io_port::data)
+      return self.register_write(static_cast<std::uint8_t>(value));
+    self.index_ = static_cast<std::uint8_t>(value);
+    return {};
   }
 };
 } // namespace dynamips::devices

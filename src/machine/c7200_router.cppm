@@ -37,15 +37,6 @@ import jit.dispatch;
 import jit.execution;
 import jit.memory;
 
-namespace {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wc23-extensions"
-constexpr unsigned char builtin_rom[] = {
-#embed "../../stable/mips64_microcode"
-};
-#pragma clang diagnostic pop
-} // namespace
-
 export namespace dynamips::c7200 {
 // RAM ends below the first device window (GT64120 at 0x14000000).
 inline constexpr std::uint32_t max_ram_megabytes = 0x14000000 / (1024 * 1024);
@@ -138,10 +129,7 @@ public:
       -> std::expected<std::unique_ptr<router>, router_error> {
     if (options.ram_megabytes == 0 || options.ram_megabytes > max_ram_megabytes)
       return std::unexpected(router_error{router_issue::invalid_ram});
-    let rom =
-        options.rom
-            ? firmware::image::read(options.rom)
-            : firmware::image::read(std::as_bytes(std::span{builtin_rom}));
+    let rom = firmware::read_boot_rom(options.rom);
     if (!rom)
       return std::unexpected(router_error{rom.error(), true});
     std::optional<firmware::image> ios;

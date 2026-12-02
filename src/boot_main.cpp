@@ -14,6 +14,7 @@ fn main(int argc, char **argv) -> int {
     const char *ios = nullptr;
     std::optional<std::string_view> console_path;
     std::optional<std::uint64_t> budget;
+    std::string_view platform = "c7200", chassis;
     bool stdio_console = false;
     bool dump_ir = false;
     bool dump_state = false;
@@ -24,8 +25,9 @@ fn main(int argc, char **argv) -> int {
         std::println(
             "Usage: c7200-boot [--rom ELF] [--ios ELF_OR_ZIP] [--budget N] "
             "[--stdio | --console PATH] [--dump-state] [--dump-ir] "
-            "[--stop-at-handoff]\n"
-            "Boot the C7200 ROM and IOS image.\n"
+            "[--stop-at-handoff] [--platform c7200|c3600] "
+            "[--chassis 3620|3640|3660]\n"
+            "Boot a C7200 or C3600 ROM and IOS image.\n"
             "Default ROM: built in. No instruction limit unless "
             "--budget is set.\n"
             "--console listens on a raw Unix stream and waits for one client "
@@ -61,7 +63,8 @@ fn main(int argc, char **argv) -> int {
         continue;
       }
       if ((argument != "--rom" && argument != "--ios" &&
-           argument != "--budget") ||
+           argument != "--budget" && argument != "--platform" &&
+           argument != "--chassis") ||
           i + 1 == argc) {
         std::println(stderr, "boot: invalid option or missing value: {}",
                      argument);
@@ -72,6 +75,10 @@ fn main(int argc, char **argv) -> int {
         rom = argv[i];
       else if (argument == "--ios")
         ios = argv[i];
+      else if (argument == "--platform")
+        platform = argv[i];
+      else if (argument == "--chassis")
+        chassis = argv[i];
       else {
         const std::string_view text{argv[i]};
         std::uint64_t limit = 0;
@@ -86,7 +93,8 @@ fn main(int argc, char **argv) -> int {
       }
     }
     return dynamips::boot::run({rom, ios, budget, dump_ir, stop_at_handoff,
-                                console_path, dump_state, stdio_console});
+                                console_path, dump_state, stdio_console, platform,
+                                chassis});
   } catch (const std::exception &error) {
     std::println(stderr, "boot: {}", error.what());
     return 1;
