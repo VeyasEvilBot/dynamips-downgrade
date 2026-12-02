@@ -179,6 +179,11 @@ public:
       const let cycle_limit = distance ? std::uint64_t{distance} * 2 -
                                              (state.cop0.half_cycle ? 1u : 0u)
                                        : UINT64_MAX;
+      // A compiled entry's code ranges are fixed until it is recompiled.
+      if (!entry.cold && !entry.bounded) {
+        entry.bounds = memory_.stable_bounds(code_ranges(entry));
+        entry.bounded = true;
+      }
       const let executed =
           entry.cold
               ? interpret(entry, state)
@@ -186,7 +191,8 @@ public:
                     native, code_ranges(entry), budget - result.instructions,
                     static_cast<std::uint32_t>(
                         std::min<std::size_t>(64, block_limit - result.blocks)),
-                    cycle_limit, memory::range_stability::stable);
+                    cycle_limit, memory::range_stability::stable,
+                    &entry.bounds);
       if (!executed)
         return execution_failure(state, executed.error(), result);
       if (!entry.fused && executed->reason == amd64::exit_reason::completed &&
@@ -335,6 +341,8 @@ private:
     std::array<cached_block *, 2> successors{};
     std::array<mips64::instruction_word, 65> source{};
     std::array<std::span<const std::byte>, 2> source_ranges{};
+    memory::watch_bounds bounds{};
+    bool bounded = false;
   };
 
   struct cache_set {
@@ -781,6 +789,7 @@ private:
       identity->blocks = blocks.size();
       identity->disjoint_state = &state;
       entry.code.emplace(std::move(*code));
+      entry.bounded = false;
       entry.instructions = blocks.front().info().instruction_count;
       entry.region = std::move(identity);
       entry.speculative_source = true;
@@ -943,6 +952,7 @@ private:
                                  : bits;
     }
     entry.code.reset();
+    entry.bounded = false;
     if (!cold)
       entry.code.emplace(std::move(native->code));
     if (!revalidate(entry, pc))

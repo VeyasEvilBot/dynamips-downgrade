@@ -240,10 +240,11 @@ public:
           std::span<const std::span<const std::byte>> code = {},
           std::uint64_t budget = UINT64_MAX, std::uint32_t blocks = 1,
           std::uint64_t cycle_limit = UINT64_MAX,
-          memory::range_stability ranges = memory::range_stability::dynamic)
-      const noexcept -> std::expected<execution_result, execution_error> {
+          memory::range_stability ranges = memory::range_stability::dynamic,
+          const memory::watch_bounds *bounds = nullptr) const noexcept
+      -> std::expected<execution_result, execution_error> {
     return execute_session<true>(session, code, budget, blocks, cycle_limit,
-                                 ranges);
+                                 ranges, bounds);
   }
 
 private:
@@ -254,7 +255,8 @@ private:
                   std::uint64_t budget, std::uint32_t blocks,
                   std::uint64_t cycle_limit,
                   memory::range_stability ranges =
-                      memory::range_stability::dynamic) const noexcept
+                      memory::range_stability::dynamic,
+                  const memory::watch_bounds *bounds = nullptr) const noexcept
       -> std::expected<execution_result, execution_error> {
     let &context = session.context_;
     const let state = session.state_;
@@ -300,7 +302,8 @@ private:
     context.block_limit = std::min<std::uint32_t>(64, blocks);
     context.cycle_limit = cycle_limit;
     const let monitor = context.memory->monitor_writes(
-        guards_writes_ ? &context.writes : nullptr);
+        guards_writes_ ? &context.writes : nullptr,
+        ranges == memory::range_stability::stable ? bounds : nullptr);
     const let pc = entry_(state.data(), &context);
     if (context.failed)
       return failed_execution(context, pc);
@@ -750,8 +753,29 @@ public:
         if (fuse)
           regions.push_back({block.info().start_pc, block.branch_pc()});
       }
+      // Fused regions keep their progress counters in registers across
+      // internal edges; every exit stores them once on the shared exit path.
+      const let executed = output.newUInt64();
+      const let block_base = output.newUInt32();
+      const let executed_blocks = output.newUInt32();
+      const let exit_pc = output.newUInt64();
+      const let exit = output.newLabel();
+      if (errors.code)
+        return failure(errors.code, 0);
+      if (fuse) {
+        if (const let e = output.xor_(executed.r32(), executed.r32()))
+          return failure(e, 0);
+        if (const let e = output.xor_(block_base, block_base))
+          return failure(e, 0);
+        if (const let e = output.xor_(executed_blocks, executed_blocks))
+          return failure(e, 0);
+      }
       const let finish = [&](asmjit::x86::Gp pc) -> asmjit::Error {
-        return output.ret(pc);
+        if (!fuse)
+          return output.ret(pc);
+        if (const let e = output.mov(exit_pc, pc))
+          return e;
+        return output.jmp(exit);
       };
       for (std::size_t region_index = 0; region_index < blocks.size();
            region_index++) {
@@ -938,19 +962,11 @@ public:
         if (fuse) {
           const let allowed = output.newLabel();
           const let stopped = output.newLabel();
-          const let total = output.newUInt64();
           const let remaining = output.newUInt64();
           const let pc = output.newUInt64();
           if (errors.code)
             return failure(errors.code, 0);
           if (const let e = output.mov(pc, asmjit::Imm{block.info().start_pc}))
-            return failure(e, 0);
-          if (const let e = output.mov(
-                  total.r32(),
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            executed_slots),
-                                   4}))
             return failure(e, 0);
           const bool cpu_effect =
               std::ranges::any_of(block.nodes(), [](const ir::node &node) {
@@ -962,7 +978,7 @@ public:
                        node.op == ir::opcode::exception_return;
               });
           if (cpu_effect) {
-            if (const let e = output.test(total, total))
+            if (const let e = output.test(executed, executed))
               return failure(e, 0);
             if (const let e = output.jnz(stopped))
               return failure(e, 0);
@@ -973,7 +989,7 @@ public:
                       context,
                       offsetof(compiled_block::execution_context, budget), 8}))
             return failure(e, 0);
-          if (const let e = output.sub(remaining, total))
+          if (const let e = output.sub(remaining, executed))
             return failure(e, 0);
           if (const let e =
                   output.cmp(remaining, block.info().instruction_count))
@@ -986,21 +1002,10 @@ public:
             return failure(e, 0);
           if (const let e = output.bind(allowed))
             return failure(e, 0);
-          if (const let e = output.mov(
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            instruction_base),
-                                   4},
-                  total.r32()))
+          if (const let e = output.mov(block_base, executed.r32()))
             return failure(e, 0);
-          if (const let e = output.add(total, block.info().instruction_count))
-            return failure(e, 0);
-          if (const let e = output.mov(
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            executed_slots),
-                                   4},
-                  total.r32()))
+          if (const let e =
+                  output.add(executed, block.info().instruction_count))
             return failure(e, 0);
           if (const let e = output.mov(
                   asmjit::x86::Mem{
@@ -1008,10 +1013,7 @@ public:
                       offsetof(compiled_block::execution_context, region), 4},
                   region_index))
             return failure(e, 0);
-          if (const let e = output.inc(asmjit::x86::Mem{
-                  context,
-                  offsetof(compiled_block::execution_context, executed_blocks),
-                  4}))
+          if (const let e = output.inc(executed_blocks))
             return failure(e, 0);
           if (likely)
             if (const let e = output.mov(
@@ -1058,12 +1060,7 @@ public:
           if (errors.code)
             return errors.code;
           if (fuse) {
-            if (const let e = output.mov(
-                    prefix,
-                    asmjit::x86::Mem{context,
-                                     offsetof(compiled_block::execution_context,
-                                              instruction_base),
-                                     4}))
+            if (const let e = output.mov(prefix, block_base))
               return e;
             if (const let e = output.add(prefix, source))
               return e;
@@ -1337,25 +1334,10 @@ public:
             return emitted;
           if (const let emitted = output.je(clean))
             return emitted;
-          const let slots = output.newUInt32();
-          if (errors.code)
-            return errors.code;
-          if (const let e = output.mov(
-                  slots,
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            instruction_base),
-                                   4}))
-            return e;
-          if (const let e = output.add(slots, source + 1))
-            return e;
           if (fuse) {
-            if (const let e = output.mov(
-                    asmjit::x86::Mem{context,
-                                     offsetof(compiled_block::execution_context,
-                                              executed_slots),
-                                     4},
-                    slots))
+            if (const let e = output.mov(executed.r32(), block_base))
+              return e;
+            if (const let e = output.add(executed, source + 1))
               return e;
           } else if (const let e = output.mov(
                          asmjit::x86::Mem{
@@ -1363,7 +1345,7 @@ public:
                              offsetof(compiled_block::execution_context,
                                       executed_slots),
                              4},
-                         slots))
+                         source + 1))
             return e;
           const let next = output.newUInt64();
           if (errors.code)
@@ -2250,28 +2232,14 @@ public:
                                               annulled_slot),
                                      1}))
               return failure(e, 0);
-            if (const let e = output.sub(
-                    asmjit::x86::Mem{context,
-                                     offsetof(compiled_block::execution_context,
-                                              executed_slots),
-                                     4},
-                    annul))
+            if (const let e = output.sub(executed, annul.r64()))
               return failure(e, 0);
           }
           const let stop = output.newLabel();
-          const let total = output.newUInt64();
-          const let count = output.newUInt32();
           if (errors.code)
             return failure(errors.code, 0);
-          if (const let e = output.mov(
-                  total.r32(),
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            executed_slots),
-                                   4}))
-            return failure(e, 0);
           if (const let e = output.cmp(
-                  total,
+                  executed,
                   asmjit::x86::Mem{
                       context,
                       offsetof(compiled_block::execution_context, cycle_limit),
@@ -2279,15 +2247,8 @@ public:
             return failure(e, 0);
           if (const let e = output.jae(stop))
             return failure(e, 0);
-          if (const let e = output.mov(
-                  count,
-                  asmjit::x86::Mem{context,
-                                   offsetof(compiled_block::execution_context,
-                                            executed_blocks),
-                                   4}))
-            return failure(e, 0);
           if (const let e = output.cmp(
-                  count,
+                  executed_blocks,
                   asmjit::x86::Mem{
                       context,
                       offsetof(compiled_block::execution_context, block_limit),
@@ -2456,6 +2417,33 @@ public:
         if (const let status = finish(next_pc))
           return failure(status, block.nodes().size());
       } // IR blocks share one bounded native function.
+      if (fuse) {
+        if (const let e = output.bind(exit))
+          return failure(e, 0);
+        if (const let e = output.mov(
+                asmjit::x86::Mem{
+                    context,
+                    offsetof(compiled_block::execution_context, executed_slots),
+                    4},
+                executed.r32()))
+          return failure(e, 0);
+        if (const let e = output.mov(
+                asmjit::x86::Mem{context,
+                                 offsetof(compiled_block::execution_context,
+                                          instruction_base),
+                                 4},
+                block_base))
+          return failure(e, 0);
+        if (const let e = output.mov(
+                asmjit::x86::Mem{context,
+                                 offsetof(compiled_block::execution_context,
+                                          executed_blocks),
+                                 4},
+                executed_blocks))
+          return failure(e, 0);
+        if (const let e = output.ret(exit_pc))
+          return failure(e, 0);
+      }
       if (const let status = output.endFunc())
         return failure(status, 0);
       if (const let status = output.finalize())

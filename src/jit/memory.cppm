@@ -179,6 +179,13 @@ struct native_store {
   reservation linked{};
 };
 
+// Monitor bounds of a stable code descriptor, reusable while its ranges stay
+// fixed: the hull of all ranges and the hull of their RAM parts.
+struct watch_bounds {
+  std::uintptr_t begin = UINTPTR_MAX, end = 0;
+  std::uintptr_t ram_begin = UINTPTR_MAX, ram_end = 0;
+};
+
 // While execution caches are active, tracked owners route every RAM write
 // through this space and keep executable non-RAM backing immutable. Borrowed
 // backing is rechecked between slices.
@@ -195,8 +202,8 @@ public:
     std::uintptr_t previous_watched_begin_, previous_watched_end_;
 
   public:
-    inline monitoring_scope(address_space &owner,
-                            write_monitor *monitor) noexcept
+    inline monitoring_scope(address_space &owner, write_monitor *monitor,
+                            const watch_bounds *bounds = nullptr) noexcept
         : owner_(owner), previous_(std::exchange(owner.monitor_, monitor)),
           previous_begin_(owner.monitor_begin_),
           previous_end_(owner.monitor_end_),
@@ -213,20 +220,12 @@ public:
         owner.monitor_end_ = owner.store_.watched_end = UINTPTR_MAX;
         return;
       }
-      owner.watch(monitor->architectural_state);
-      for (const let range : monitor->ranges) {
-        if (range.empty())
-          continue;
-        const let begin = reinterpret_cast<std::uintptr_t>(range.data());
-        if (range.size() > UINTPTR_MAX - begin) {
-          owner.monitor_begin_ = owner.store_.watched_begin = 0;
-          owner.monitor_end_ = owner.store_.watched_end = UINTPTR_MAX;
-          break;
-        }
-        owner.monitor_begin_ = std::min(owner.monitor_begin_, begin);
-        owner.monitor_end_ = std::max(owner.monitor_end_, begin + range.size());
-        owner.watch(range);
-      }
+      let computed = bounds ? *bounds : owner.stable_bounds(monitor->ranges);
+      owner.include_ram(monitor->architectural_state, computed);
+      owner.monitor_begin_ = computed.begin;
+      owner.monitor_end_ = computed.end;
+      owner.store_.watched_begin = computed.ram_begin;
+      owner.store_.watched_end = computed.ram_end;
     }
 
     monitoring_scope(const monitoring_scope &) = delete;
@@ -241,9 +240,28 @@ public:
     }
   };
 
-  [[nodiscard]] inline fn monitor_writes(write_monitor *monitor) noexcept
+  [[nodiscard]] inline fn
+  monitor_writes(write_monitor *monitor,
+                 const watch_bounds *bounds = nullptr) noexcept
       -> monitoring_scope {
-    return monitoring_scope{*this, monitor};
+    return monitoring_scope{*this, monitor, bounds};
+  }
+
+  [[nodiscard]] fn
+  stable_bounds(std::span<const std::span<const std::byte>> ranges)
+      const noexcept -> watch_bounds {
+    watch_bounds result;
+    for (const let range : ranges) {
+      if (range.empty())
+        continue;
+      const let begin = reinterpret_cast<std::uintptr_t>(range.data());
+      if (range.size() > UINTPTR_MAX - begin)
+        return {0, UINTPTR_MAX, 0, UINTPTR_MAX};
+      result.begin = std::min(result.begin, begin);
+      result.end = std::max(result.end, begin + range.size());
+      include_ram(range, result);
+    }
+    return result;
   }
 
   static constexpr std::size_t first_level_entries = 256;
@@ -711,17 +729,17 @@ private:
                          backing_policy backing) noexcept
       : ram_(ram), backing_(backing) {}
 
-  // Widens the native store hull by the part of range inside RAM; native
-  // stores never touch other host memory.
-  inline fn watch(std::span<const std::byte> range) noexcept -> void {
+  // Widens the RAM hull by range; native stores never touch other memory.
+  inline fn include_ram(std::span<const std::byte> range,
+                        watch_bounds &bounds) const noexcept -> void {
     const let begin = reinterpret_cast<std::uintptr_t>(range.data());
     const let end =
         range.size() > UINTPTR_MAX - begin ? UINTPTR_MAX : begin + range.size();
     if (range.empty() || end <= store_.ram ||
         begin >= store_.ram + store_.ram_bytes)
       return;
-    store_.watched_begin = std::min(store_.watched_begin, begin);
-    store_.watched_end = std::max(store_.watched_end, end);
+    bounds.ram_begin = std::min(bounds.ram_begin, begin);
+    bounds.ram_end = std::max(bounds.ram_end, end);
   }
 
   inline fn external_effect() noexcept -> void {
