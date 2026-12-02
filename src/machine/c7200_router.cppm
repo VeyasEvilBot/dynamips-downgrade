@@ -33,6 +33,7 @@ import devices.rom_services;
 import machine.c7200;
 import machine.core;
 import machine.firmware;
+import machine.state_files;
 import jit.dispatch;
 import jit.execution;
 import jit.memory;
@@ -139,20 +140,15 @@ public:
         return std::unexpected(router_error{loaded.error()});
       ios.emplace(std::move(*loaded));
     }
-    let flash =
-        state_file(options.bootflash_path, devices::bootflash::size, 0xff);
+    let flash = machine::state_file(options.bootflash_path,
+                                     devices::bootflash::size, 0xff);
     if (!flash)
       return std::unexpected(router_error{flash.error()});
-    let nvram_file = state_file(options.nvram_path, nvram_bytes, 0);
+    let nvram_file = machine::nvram_file::open(
+        options.nvram_path, nvram_bytes, nvram_layout, options.startup_config,
+        options.private_config);
     if (!nvram_file)
-      return std::unexpected(router_error{nvram_file.error()});
-    if (options.startup_config || options.private_config) {
-      const let stored = provision(
-          std::as_writable_bytes(std::span{nvram_file->data(), nvram_bytes}),
-          options.startup_config, options.private_config);
-      if (!stored)
-        return std::unexpected(router_error{stored.error()});
-    }
+      return std::unexpected(state_failure(nvram_file.error()));
     std::unique_ptr<router> result{
         new (std::nothrow) router{options, ios ? ios->entry() : 0,
                                   ios ? ios->machine_id() : std::uint16_t{0},
@@ -199,15 +195,9 @@ public:
   [[nodiscard]] fn read_config(std::string &startup,
                                 std::string &private_config) const
       -> std::expected<bool, router_error> {
-    startup.clear();
-    private_config.clear();
-    const let found = devices::nvram::read(
-        std::as_writable_bytes(std::span{nvram_storage_.data(), nvram_bytes}),
-        nvram_layout, [&](bool is_startup, char value) {
-          (is_startup ? startup : private_config).push_back(value);
-        });
+    let found = nvram_storage_.read(startup, private_config);
     if (!found)
-      return std::unexpected(router_error{router_issue::invalid_config});
+      return std::unexpected(state_failure(found.error()));
     return *found;
   }
 
@@ -220,7 +210,7 @@ public:
 private:
   bool has_ios_;
   devices::rom_services services_;
-  host::mapped_file nvram_storage_;
+  machine::nvram_file nvram_storage_;
   devices::byte_memory nvram_;
   host::mapped_file flash_storage_;
   devices::bootflash flash_;
@@ -231,46 +221,15 @@ private:
   devices::gt64120 controller_{{0x14000000}};
   std::unique_ptr<machine::instance> board_;
 
-  static fn state_file(const char *path, std::size_t size,
-                        unsigned char fill) noexcept
-      -> std::expected<host::mapped_file, std::error_code> {
-    if (path)
-      return host::map_file(path, size, fill);
-    let memory = host::map_zeroed(size);
-    if (!memory)
-      return std::unexpected(memory.error());
-    if (fill)
-      std::fill_n(memory->get(), size, fill);
-    return host::mapped_file{std::move(*memory), size};
-  }
-
-  // Replaces the requested configurations and keeps the others.
-  static fn provision(std::span<std::byte> storage,
-                       std::optional<std::span<const std::byte>> startup,
-                       std::optional<std::span<const std::byte>> private_config)
-      -> std::expected<void, router_error> {
-    std::string old_startup, old_private;
-    if (!startup || !private_config) {
-      const let found = devices::nvram::read(
-          storage, nvram_layout, [&](bool is_startup, char value) {
-            (is_startup ? old_startup : old_private).push_back(value);
-          });
-      if (!found)
-        return std::unexpected(router_error{router_issue::invalid_config});
-    }
-    const let written = devices::nvram::write(
-        storage, nvram_layout,
-        {startup ? *startup : std::as_bytes(std::span{old_startup}),
-         private_config ? *private_config
-                        : std::as_bytes(std::span{old_private})});
-    if (!written)
-      return std::unexpected(router_error{router_issue::invalid_config});
-    return {};
+  static fn state_failure(const machine::state_error &error) -> router_error {
+    if (const let *host = std::get_if<std::error_code>(&error.cause))
+      return router_error{*host};
+    return router_error{router_issue::invalid_config};
   }
 
   router(const router_options &options, std::uint64_t ios_entry,
          std::uint16_t machine_id, host::mapped_file flash,
-         host::mapped_file nvram_file) noexcept
+         machine::nvram_file nvram_file) noexcept
       : has_ios_(ios_entry != 0),
         services_{{0x16000000},
                   {.nvram = {0xffffffffbe000000ULL},
@@ -283,9 +242,7 @@ private:
                    .nvram_kibibytes = nvram_kibibytes,
                    .iomem_megabytes = 0}},
         nvram_storage_(std::move(nvram_file)),
-        nvram_{{0x1e000000},
-               std::as_writable_bytes(
-                   std::span{nvram_storage_.data(), nvram_bytes})},
+        nvram_{{0x1e000000}, nvram_storage_.bytes()},
         flash_storage_(std::move(flash)),
         flash_{{0x1a000000},
                std::as_writable_bytes(std::span{flash_storage_.data(),

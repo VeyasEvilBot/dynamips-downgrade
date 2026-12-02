@@ -27,6 +27,7 @@ export module runtime.machine;
 
 import boot.application;
 import host.console;
+import machine.c3600_router;
 import machine.c7200_router;
 import jit.devices;
 import jit.dispatch;
@@ -96,7 +97,9 @@ struct machine_options {
 enum class session_issue { invalid_state, unsupported };
 
 struct session_error {
-  std::variant<session_issue, c7200::router_error, std::error_code> cause;
+  std::variant<session_issue, c7200::router_error, c3600::router_error,
+               std::error_code>
+      cause;
   std::string message;
 };
 
@@ -104,6 +107,15 @@ struct session_error {
 // while running; control calls only change requests and join the worker.
 // Control calls may come from any thread but are serialized internally.
 class machine {
+  using router_handle = std::variant<std::unique_ptr<c7200::router>,
+                                     std::unique_ptr<c3600::router>>;
+
+  router_handle router_;
+
+  template <typename Visitor> fn with_router(Visitor &&visitor) {
+    return std::visit([&](let &router) { return visitor(*router); }, router_);
+  }
+
 public:
   machine(const machine &) = delete;
   fn operator=(const machine &) -> machine & = delete;
@@ -161,10 +173,11 @@ public:
     try {
       // A finished guest restarts from a cold boot with fresh firmware state.
       if (used_) {
-        if (const let flushed = router_->flush())
+        if (const let flushed =
+                with_router([](let &router) { return router.flush(); }))
           return std::unexpected(session_error{
               flushed, std::format("state files: {}", flushed.message())});
-        router_.reset();
+        // On failure the previous router stays usable for read_config.
         let router = build(false);
         if (!router)
           return std::unexpected(router.error());
@@ -239,11 +252,14 @@ public:
     if (current == machine_state::running || current == machine_state::paused)
       return std::unexpected(invalid_state("stop the machine first"));
     try {
-      let found = router_->read_config(startup, private_config);
-      if (!found)
-        return std::unexpected(session_error{
-            found.error(), "NVRAM holds an unreadable configuration"});
-      return *found;
+      return with_router(
+          [&](let &router) -> std::expected<bool, session_error> {
+            let found = router.read_config(startup, private_config);
+            if (!found)
+              return std::unexpected(session_error{
+                  found.error(), "NVRAM holds an unreadable configuration"});
+            return *found;
+          });
     } catch (const std::bad_alloc &) {
       return std::unexpected(out_of_memory());
     }
@@ -251,7 +267,6 @@ public:
 
 private:
   machine_options options_;
-  std::unique_ptr<c7200::router> router_;
   std::unique_ptr<host::console_transport> console_;
   std::thread worker_;
   std::mutex control_;
@@ -273,18 +288,39 @@ private:
   // Rejects hardware the new core does not model yet.
   static fn check(const machine_options &options)
       -> std::optional<session_error> {
-    if (options.platform != platform::c7200)
+    switch (options.platform) {
+    case platform::c7200:
+      if (!options.chassis.empty() && options.chassis != "npe-400")
+        return unsupported("only the NPE-400 is implemented");
+      if (!options.midplane.empty() && options.midplane != "vxr")
+        return unsupported("only the VXR midplane is implemented");
+      break;
+    case platform::c3600:
+      if (!c3600_chassis(options.chassis))
+        return unsupported("C3600 chassis must be 3620, 3640 or 3660");
+      if (!options.midplane.empty())
+        return unsupported("only the C7200 has a midplane");
+      break;
+    default:
       return unsupported("platform is not implemented on the native core yet");
-    if (!options.chassis.empty() && options.chassis != "npe-400")
-      return unsupported("only the NPE-400 is implemented");
-    if (!options.midplane.empty() && options.midplane != "vxr")
-      return unsupported("only the VXR midplane is implemented");
+    }
     if (options.mac_address)
       return unsupported("chassis MAC address programming is not "
                          "implemented yet");
     if (!options.cards.empty() || !options.links.empty())
       return unsupported("port adapters and NIO links are not implemented "
                          "yet");
+    return std::nullopt;
+  }
+
+  static fn c3600_chassis(const std::string &name) noexcept
+      -> std::optional<c3600::chassis> {
+    if (name.empty() || name == "3640")
+      return c3600::chassis::c3640;
+    if (name == "3620")
+      return c3600::chassis::c3620;
+    if (name == "3660")
+      return c3600::chassis::c3660;
     return std::nullopt;
   }
 
@@ -297,35 +333,51 @@ private:
   }
 
   // Configurations are provisioned once; a restart keeps what IOS saved.
-  fn build(bool provision)
-      -> std::expected<std::unique_ptr<c7200::router>, session_error> {
-    c7200::router_options router{
-        .image = options_.image.empty() ? nullptr : options_.image.c_str(),
-        .rom = options_.rom.empty() ? nullptr : options_.rom.c_str()};
-    if (options_.ram_megabytes)
-      router.ram_megabytes = options_.ram_megabytes;
-    if (options_.configuration_register)
-      router.configuration_register = options_.configuration_register;
+  fn build(bool provision) -> std::expected<router_handle, session_error> {
     std::string nvram, bootflash;
     if (!options_.state_directory.empty()) {
       const std::filesystem::path directory{options_.state_directory};
       nvram = (directory / "nvram").string();
       bootflash = (directory / "bootflash").string();
-      router.nvram_path = nvram.c_str();
-      router.bootflash_path = bootflash.c_str();
     }
-    if (provision && options_.startup_config)
-      router.startup_config =
-          std::as_bytes(std::span{*options_.startup_config});
-    if (provision && options_.private_config)
-      router.private_config =
-          std::as_bytes(std::span{*options_.private_config});
+    const let fill = [&](let &router) {
+      router.image = options_.image.empty() ? nullptr : options_.image.c_str();
+      router.rom = options_.rom.empty() ? nullptr : options_.rom.c_str();
+      if (options_.ram_megabytes)
+        router.ram_megabytes = options_.ram_megabytes;
+      if (options_.configuration_register)
+        router.configuration_register = options_.configuration_register;
+      if (!nvram.empty()) {
+        router.nvram_path = nvram.c_str();
+        router.bootflash_path = bootflash.c_str();
+      }
+      if (provision && options_.startup_config)
+        router.startup_config =
+            std::as_bytes(std::span{*options_.startup_config});
+      if (provision && options_.private_config)
+        router.private_config =
+            std::as_bytes(std::span{*options_.private_config});
+    };
+    if (options_.platform == platform::c3600) {
+      c3600::router_options router{
+          .model =
+              c3600_chassis(options_.chassis).value_or(c3600::chassis::c3640)};
+      fill(router);
+      let created = c3600::router::create(router);
+      if (!created)
+        return std::unexpected(session_error{
+            created.error(),
+            c3600::describe(created.error(), router.rom, router.image)});
+      return router_handle{std::move(*created)};
+    }
+    c7200::router_options router;
+    fill(router);
     let created = c7200::router::create(router);
     if (!created)
       return std::unexpected(session_error{
           created.error(),
           c7200::describe(created.error(), router.rom, router.image)});
-    return std::move(*created);
+    return router_handle{std::move(*created)};
   }
 
   fn shutdown() noexcept -> void {
@@ -339,9 +391,14 @@ private:
     std::lock_guard lock{mutex_};
     if (state_ == machine_state::running || state_ == machine_state::paused)
       state_ = machine_state::stopped;
-    if (router_)
-      if (const let flushed = router_->flush(); flushed && failure_.empty())
-        failure_ = std::format("state files: {}", flushed.message());
+    // A failed create leaves no router behind.
+    const let flushed = std::visit(
+        [](const let &router) {
+          return router ? router->flush() : std::error_code{};
+        },
+        router_);
+    if (flushed && failure_.empty())
+      failure_ = std::format("state files: {}", flushed.message());
   }
 
   fn set_state(machine_state state) noexcept -> void {
@@ -378,22 +435,25 @@ private:
         if (stop_requested_)
           return;
       }
-      const let result = router_->run_slice(
-          std::numeric_limits<std::uint64_t>::max(), boot::slice_blocks);
-      if (console_) {
-        const let serviced = boot::service_console(
-            *console_, router_->services(), router_->io(), next_poll);
-        if (!serviced) {
-          finish(machine_state::failed,
-                 std::format("console: {}", serviced.error().message()));
-          return;
-        }
-      } else if (const let flushed =
-                     boot::flush_consoles(router_->services(), router_->io(),
-                                          nullptr, nullptr, true);
-                 !flushed) {
+      const let result = with_router([](let &router) {
+        return router.run_slice(std::numeric_limits<std::uint64_t>::max(),
+                                boot::slice_blocks);
+      });
+      const let console = with_router(
+          [&](let &router) -> std::expected<void, std::error_code> {
+            if (console_) {
+              const let serviced = boot::service_console(
+                  *console_, router.services(), router.io(), next_poll);
+              if (!serviced)
+                return std::unexpected(serviced.error());
+              return {};
+            }
+            return boot::flush_consoles(router.services(), router.io(), nullptr,
+                                        nullptr, true);
+          });
+      if (!console) {
         finish(machine_state::failed,
-               std::format("console: {}", flushed.error().message()));
+               std::format("console: {}", console.error().message()));
         return;
       }
       if (!result) {
@@ -416,9 +476,8 @@ private:
             "bytes)",
             guest->pc, static_cast<unsigned>(guest->access.reason),
             guest->access.address.value,
-            guest->access.access == jit::memory::access_kind::write
-                ? "write"
-                : "read",
+            guest->access.access == jit::memory::access_kind::write ? "write"
+                                                                    : "read",
             static_cast<unsigned>(guest->access.size));
       return std::format("guest stopped at PC {:#x} (dispatcher error {})",
                          guest->pc, static_cast<unsigned>(guest->code));

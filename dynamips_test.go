@@ -45,8 +45,9 @@ func TestSetupErrors(t *testing.T) {
 
 func TestUnsupportedHardware(t *testing.T) {
 	for name, config := range map[string]dynamips.Config{
-		"platform": {Platform: dynamips.C1700},
-		"chassis":  {Chassis: "npe-g2"},
+		"platform":      {Platform: dynamips.C1700},
+		"C3600 chassis": {Platform: dynamips.C3600, Chassis: "3699"},
+		"chassis":       {Chassis: "npe-g2"},
 		"both consoles": {ConsoleSocket: filepath.Join(t.TempDir(), "c.sock"),
 			ConsolePort: 1},
 	} {
@@ -91,6 +92,22 @@ func TestPersistence(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(directory, name)); err != nil {
 			t.Error(err)
 		}
+	}
+	// The C3600 keeps its configuration in its own NVRAM layout.
+	c3600, err := dynamips.New(dynamips.Config{
+		Platform: dynamips.C3600, Chassis: "3660", StateDirectory: t.TempDir(),
+		StartupConfig: []byte("hostname C36\nend\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := c3600.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if startup, _, err := c3600.ReadConfig(); err != nil || string(startup) != "hostname C36\nend\n" {
+		t.Fatalf("C3600 config: %q %v", startup, err)
 	}
 }
 

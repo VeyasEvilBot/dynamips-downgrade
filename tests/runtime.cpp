@@ -279,12 +279,16 @@ fn ios(const char *image) -> bool {
 
 // A provisioned startup-config names the router, IOS saves a change over the
 // Telnet console, and the saved NVRAM survives a cold restart.
-fn ios_config(const char *image) -> bool {
+fn ios_config(const char *image,
+              runtime::platform platform = runtime::platform::c7200,
+              const char *chassis = "") -> bool {
   char directory[] = "/tmp/dynamips-ios-state-XXXXXX";
   if (!check(::mkdtemp(directory) != nullptr, "create state directory"))
     return false;
   runtime::machine_options options;
   options.image = image;
+  options.platform = platform;
+  options.chassis = chassis;
   options.state_directory = directory;
   options.console_port = free_port();
   options.startup_config = "hostname R7\nend\n";
@@ -314,6 +318,9 @@ fn ios_config(const char *image) -> bool {
     return false;
   };
   passed = passed && check(prompt("R7>"), "IOS applies the startup-config");
+  if (!passed)
+    std::println(stderr, "runtime test: console tail:\n{}",
+                 output.substr(output.size() > 600 ? output.size() - 600 : 0));
   output.clear();
   passed =
       passed && check(type(fd, "enable\rconfigure terminal\rhostname R8\rend\r"
@@ -353,6 +360,13 @@ fn main() -> int {
   if (!setup_errors() || !persistence() || !rom_only())
     return 1;
   const char *image = std::getenv("DYNAMIPS_IOS_IMAGE");
+  // DYNAMIPS_C3600_IMAGE boots a C3640 image through the same checks.
+  if (const char *c3600 = std::getenv("DYNAMIPS_C3600_IMAGE");
+      c3600 && *c3600) {
+    if (!ios_config(c3600, runtime::platform::c3600, "3640"))
+      return 1;
+    std::println("runtime: C3640 Telnet and saved configuration passed");
+  }
   if (image && *image) {
     if (!ios(image) || !ios_config(image))
       return 1;

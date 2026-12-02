@@ -1,6 +1,5 @@
 module;
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -35,9 +34,15 @@ import jit.dispatch;
 import jit.execution;
 import jit.memory;
 import machine.core;
+import devices.nvram_filesystem;
 import machine.firmware;
+import machine.state_files;
 
 export namespace dynamips::c3600 {
+// From legacy dev_c3600.c: the ROM keeps the first 2 KiB and IOS headers
+// carry offsets relative to the filesystem.
+inline constexpr devices::nvram::layout nvram_layout{.rom_reserved = 2048};
+
 struct router_options {
   const char *image = nullptr;
   const char *rom = nullptr;
@@ -45,9 +50,20 @@ struct router_options {
   std::uint32_t ram_megabytes = default_ram_megabytes;
   std::uint16_t configuration_register = c3600::configuration_register;
   machine::boot_mode boot = machine::boot_mode::run;
+  // State files; null keeps NVRAM and bootflash in memory only.
+  const char *nvram_path = nullptr;
+  const char *bootflash_path = nullptr;
+  // Absent keeps the configuration already stored in NVRAM.
+  std::optional<std::span<const std::byte>> startup_config{};
+  std::optional<std::span<const std::byte>> private_config{};
 };
 
-enum class router_issue { invalid_chassis, invalid_ram, invalid_pci_layout };
+enum class router_issue {
+  invalid_chassis,
+  invalid_ram,
+  invalid_pci_layout,
+  invalid_config
+};
 
 struct router_error {
   std::variant<router_issue, firmware::error, machine::setup_error,
@@ -66,6 +82,8 @@ fn describe(const router_error &error, const char *rom_path,
       return "RAM size does not fit the C3600 memory map";
     case router_issue::invalid_pci_layout:
       return "invalid C3600 PCI layout";
+    case router_issue::invalid_config:
+      return "configuration does not fit the NVRAM filesystem";
     }
   }
   if (const let *failure = std::get_if<firmware::error>(&error.cause)) {
@@ -119,14 +137,26 @@ public:
         return std::unexpected(router_error{loaded.error()});
       ios.emplace(std::move(*loaded));
     }
-    let flash = host::allocate_aligned(jit::memory::page_size,
-                                        devices::bootflash::size);
+    let flash = machine::state_file(options.bootflash_path,
+                                     devices::bootflash::size, 0xff);
     if (!flash)
       return std::unexpected(router_error{flash.error()});
-    std::fill_n(flash->get(), devices::bootflash::size,
-                static_cast<unsigned char>(0xff));
+    let nvram_file = machine::nvram_file::open(
+        options.nvram_path, nvram_size, nvram_layout, options.startup_config,
+        options.private_config);
+    if (!nvram_file)
+      return std::unexpected(state_failure(nvram_file.error()));
+    // As legacy does for empty NVRAM, IOS skips it when nothing is stored.
+    std::string startup, private_config;
+    const let stored = nvram_file->read(startup, private_config);
+    if (!stored)
+      return std::unexpected(state_failure(stored.error()));
+    std::uint16_t boot_register = options.configuration_register;
+    if (!*stored)
+      boot_register |= 0x40;
     std::unique_ptr<router> result{new (std::nothrow) router{
-        *model, options, ios ? ios->entry() : 0, std::move(*flash)}};
+        *model, options, boot_register, ios ? ios->entry() : 0,
+        std::move(*flash), std::move(*nvram_file)}};
     if (!result)
       return std::unexpected(
           router_error{std::make_error_code(std::errc::not_enough_memory)});
@@ -163,6 +193,23 @@ public:
   fn io() noexcept -> devices::ns16552 & { return uart_; }
   fn has_ios() const noexcept -> bool { return has_ios_; }
 
+  // Writes NVRAM and bootflash back to their state files.
+  [[nodiscard]] fn flush() const noexcept -> std::error_code {
+    if (const let error = nvram_storage_.flush())
+      return error;
+    return flash_storage_.flush();
+  }
+
+  // Copies the stored startup and private configurations.
+  [[nodiscard]] fn read_config(std::string &startup,
+                                std::string &private_config) const
+      -> std::expected<bool, router_error> {
+    let found = nvram_storage_.read(startup, private_config);
+    if (!found)
+      return std::unexpected(state_failure(found.error()));
+    return *found;
+  }
+
   [[nodiscard]] fn run_slice(std::uint64_t budget, std::size_t blocks,
                               bool dump_ir = false) noexcept
       -> std::expected<jit::dispatch_result, jit::execution_error> {
@@ -174,10 +221,10 @@ private:
 
   bool has_ios_;
   devices::rom_services services_;
-  std::array<std::byte, nvram_size> nvram_bytes_{};
-  devices::byte_memory nvram_{windows[nvram.value].range.base, nvram_bytes_};
+  machine::nvram_file nvram_storage_;
+  devices::byte_memory nvram_;
   devices::ns16552 uart_{windows[duart.value].range.base};
-  host::owned_bytes flash_storage_;
+  host::mapped_file flash_storage_;
   devices::bootflash flash_;
   devices::c3600_iofpga fpga_;
   devices::gt64120 controller_;
@@ -192,8 +239,15 @@ private:
           -> std::expected<void, jit::memory::device_error> { return {}; }};
   std::unique_ptr<machine::instance> board_;
 
+  static fn state_failure(const machine::state_error &error) -> router_error {
+    if (const let *host = std::get_if<std::error_code>(&error.cause))
+      return router_error{*host};
+    return router_error{router_issue::invalid_config};
+  }
+
   router(const definition &model, const router_options &options,
-         std::uint64_t ios_entry, host::owned_bytes flash) noexcept
+         std::uint16_t boot_register, std::uint64_t ios_entry,
+         host::mapped_file flash, machine::nvram_file nvram_file) noexcept
       : has_ios_(ios_entry != 0),
         services_{{0x16000000},
                   {.nvram = {machine::uncached_base +
@@ -201,16 +255,17 @@ private:
                    .ios_entry = {ios_entry},
                    .elf_machine_id = model.elf_id,
                    .ram_megabytes = options.ram_megabytes,
-                   .configuration_register = static_cast<std::uint16_t>(
-                       options.configuration_register | 0x40),
+                   .configuration_register = boot_register,
                    .rom_megabytes = static_cast<std::uint32_t>(
                        model.machine.rom.size / (1024 * 1024)),
                    .nvram_kibibytes = nvram_size / 1024,
                    .smart_init_iomem = 5}},
+        nvram_storage_(std::move(nvram_file)),
+        nvram_{windows[nvram.value].range.base, nvram_storage_.bytes()},
         flash_storage_(std::move(flash)),
         flash_{windows[bootflash.value].range.base,
                std::as_writable_bytes(
-                   std::span{flash_storage_.get(), devices::bootflash::size})},
+                   std::span{flash_storage_.data(), devices::bootflash::size})},
         fpga_{windows[io_fpga.value].range.base, model.fpga_id, model.eeprom,
               flash_},
         controller_{windows[galileo.value].range.base, model.controller},
