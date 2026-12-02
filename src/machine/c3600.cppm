@@ -1,7 +1,6 @@
 module;
 
 #include <array>
-#include <cstddef>
 #include <cstdint>
 #include <span>
 
