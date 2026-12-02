@@ -21,8 +21,7 @@ public:
     command->add_option("IMAGE", image_, "IOS ELF image or ZIP archive")
         ->required()
         ->check(CLI::ExistingFile);
-    command->add_option("--rom", rom_, "C7200 ROM microcode ELF")
-        ->capture_default_str()
+    command->add_option("--rom", rom_, "C7200 ROM microcode ELF (default: built in)")
         ->check(CLI::ExistingFile);
     let *socket = command->add_option(
         "--console", console_,
@@ -59,7 +58,7 @@ public:
                       "Stop when the ROM transfers execution to IOS");
     command->callback([this, &exit_code] {
       boot::options options;
-      options.rom = rom_.c_str();
+      options.rom = rom_.empty() ? nullptr : rom_.c_str();
       options.ios = image_.c_str();
       options.budget = budget_;
       options.dump_ir = dump_ir_;
@@ -74,7 +73,7 @@ public:
 
 private:
   std::string image_;
-  std::string rom_ = "stable/mips64_microcode";
+  std::string rom_;
   std::string console_;
   std::optional<std::uint64_t> budget_;
   bool stdio_ = false;

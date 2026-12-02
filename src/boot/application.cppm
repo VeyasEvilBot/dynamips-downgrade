@@ -1,6 +1,5 @@
 module;
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cerrno>
@@ -25,73 +24,36 @@ module;
 
 export module boot.application;
 
-import devices.byte_memory;
-import devices.bootflash;
-import host_memory;
-import devices.c7200_midplane;
-import devices.c7200_environment;
-import devices.gt64120;
-import devices.clpd6729;
 import devices.c7200_iofpga;
 import devices.rom_services;
 import machine.firmware;
 import machine.core;
-import machine.c7200;
+import machine.c7200_router;
 import jit.memory;
 import jit.dispatch;
 import jit.amd64;
 import jit.devices;
 import host.console;
 
-namespace {
-namespace machine = dynamips::machine;
-
+export namespace dynamips::boot {
 // Guest blocks between host service boundaries. Interrupts are still taken
 // between blocks and console polling stays capped at 1 kHz; larger slices let
 // exact Count-wait batches and dispatch amortize per-slice host work.
-constexpr std::size_t slice_blocks = 16384;
-
-fn load(const char *path)
-    -> std::expected<dynamips::firmware::image, dynamips::firmware::error> {
-  let result = dynamips::firmware::image::read(path);
-  if (!result) {
-    const let &error = result.error();
-    if (error.host)
-      std::println(stderr, "boot: {}: {}", path, error.host.message());
-    else
-      std::println(stderr, "boot: {}: {} at section {}", path,
-                   dynamips::firmware::message(error.code), error.section);
-  }
-  return result;
-}
-
-fn setup_message(machine::setup_issue issue) noexcept -> std::string_view {
-  switch (issue) {
-  case machine::setup_issue::invalid_definition:
-    return "invalid chassis memory or device layout";
-  case machine::setup_issue::invalid_attachment:
-    return "duplicate or invalid device attachment";
-  case machine::setup_issue::invalid_firmware:
-    return "firmware entry or section does not fit the chassis RAM/ROM layout";
-  case machine::setup_issue::boot_window_too_large:
-    return "ROM boot window exceeds the current dispatcher limit";
-  }
-  return "machine setup failed";
-}
+inline constexpr std::size_t slice_blocks = 16384;
 
 template <typename Drain>
 fn flush_output(Drain &&drain,
                   dynamips::host::console_transport *transport = nullptr,
-                  bool *blocked = nullptr)
+                  bool *blocked = nullptr, bool discard = false)
     -> std::expected<void, std::error_code> {
   for (const bool auxiliary : {false, true}) {
     FILE *stream = !auxiliary ? stdout : stderr;
     const let drained =
         drain(auxiliary,
-              [stream, auxiliary, transport,
-               blocked](std::span<const std::byte> bytes) noexcept
+              [stream, auxiliary, transport, blocked,
+               discard](std::span<const std::byte> bytes) noexcept
                   -> std::expected<std::size_t, std::error_code> {
-                if (auxiliary)
+                if (auxiliary || discard)
                   return bytes.size();
                 if (transport) {
                   const let count = transport->send(bytes);
@@ -118,16 +80,18 @@ fn flush_output(Drain &&drain,
         return std::unexpected(*cause);
       return std::unexpected(std::make_error_code(std::errc::protocol_error));
     }
-    if (!transport && !auxiliary && *drained != 0 && std::fflush(stream) != 0)
+    if (!transport && !discard && !auxiliary && *drained != 0 &&
+        std::fflush(stream) != 0)
       return std::unexpected(std::error_code{errno, std::generic_category()});
   }
   return {};
 }
 
+// Without a transport, console output goes to stdout unless discarded.
 fn flush_consoles(dynamips::devices::rom_services &services,
                     dynamips::devices::c7200_iofpga &io,
                     dynamips::host::console_transport *transport = nullptr,
-                    bool *blocked = nullptr)
+                    bool *blocked = nullptr, bool discard = false)
     -> std::expected<void, std::error_code> {
   const let rom = flush_output(
       [&services](bool auxiliary, let &&sink) {
@@ -135,14 +99,14 @@ fn flush_consoles(dynamips::devices::rom_services &services,
         return services.drain(auxiliary ? rom_output::log : rom_output::console,
                               std::forward<decltype(sink)>(sink));
       },
-      transport, blocked);
+      transport, blocked, discard);
   if (!rom)
     return std::unexpected(rom.error());
   return flush_output(
       [&io](bool auxiliary, let &&sink) {
         return io.drain(auxiliary, std::forward<decltype(sink)>(sink));
       },
-      transport, blocked);
+      transport, blocked, discard);
 }
 
 // Service boundaries own all host I/O. Pending bytes stay in their source FIFO
@@ -177,6 +141,14 @@ fn service_console(dynamips::host::console_transport &transport,
   }
 }
 
+} // namespace dynamips::boot
+
+namespace {
+namespace machine = dynamips::machine;
+using dynamips::boot::flush_consoles;
+using dynamips::boot::slice_blocks;
+using dynamips::boot::service_console;
+
 fn dump_cpu(machine::instance &board, dynamips::devices::c7200_iofpga &io,
               std::optional<std::uint64_t> fault_pc = {}) -> void {
   const let &cpu = board.cpu();
@@ -207,82 +179,20 @@ fn run(const char *rom_path, const char *ios_path,
          std::optional<std::uint64_t> budget, bool dump_ir,
          bool stop_at_handoff, std::optional<std::string_view> console_path,
          bool dump_state, bool stdio_console) -> int {
-  let rom = load(rom_path);
-  if (!rom)
-    return 1;
-  std::optional<dynamips::firmware::image> ios;
-  if (ios_path) {
-    let loaded = load(ios_path);
-    if (!loaded)
-      return 1;
-    ios.emplace(std::move(*loaded));
-  }
-  dynamips::devices::rom_services services{
-      {0x16000000},
-      {.nvram = {0xffffffffbe000000ULL},
-       .ios_entry = {ios ? ios->entry() : 0},
-       .elf_machine_id = ios ? ios->machine_id() : std::uint16_t{0},
-       .ram_megabytes = static_cast<std::uint32_t>(
-           dynamips::c7200::npe400.ram_bytes / (1024 * 1024)),
-       .configuration_register = dynamips::c7200::configuration_register,
-       .rom_megabytes = static_cast<std::uint32_t>(
-           dynamips::c7200::npe400.rom.size / (1024 * 1024)),
-       .nvram_kibibytes = 128,
-       .iomem_megabytes = 0}};
-  std::array<std::byte, 128 * 1024> nvram_bytes{};
-  dynamips::devices::byte_memory nvram{{0x1e000000}, nvram_bytes};
-  let flash_storage = dynamips::host::allocate_aligned(
-      jit::memory::page_size, dynamips::devices::bootflash::size);
-  if (!flash_storage) {
-    std::println(stderr, "boot: flash backing allocation failed: {}",
-                 flash_storage.error().message());
+  let router = dynamips::c7200::router::create(
+      {.image = ios_path,
+       .rom = rom_path,
+       .boot = stop_at_handoff ? machine::boot_mode::handoff
+                               : machine::boot_mode::run});
+  if (!router) {
+    std::println(stderr, "boot: {}",
+                 dynamips::c7200::describe(router.error(), rom_path, ios_path));
     return 1;
   }
-  std::fill_n(flash_storage->get(), dynamips::devices::bootflash::size,
-              static_cast<unsigned char>(0xff));
-  dynamips::devices::bootflash flash{
-      {0x1a000000},
-      std::as_writable_bytes(
-          std::span{flash_storage->get(), dynamips::devices::bootflash::size})};
-  dynamips::devices::c7200_environment environment;
-  dynamips::devices::c7200_midplane midplane{&environment};
-  dynamips::devices::c7200_iofpga io{dynamips::c7200::npe400_eeprom,
-                                     dynamips::c7200::vxr_eeprom, &environment};
-  dynamips::devices::clpd6729 pcmcia;
-  dynamips::devices::gt64120 controller{{0x14000000}};
-  if (!controller.configure_bridges(dynamips::c7200::npe400_bridges)) {
-    std::println(stderr, "boot: invalid built-in PCI bridge configuration");
-    return 1;
-  }
-  const std::array functions{pcmcia.configuration()};
-  if (!controller.configure_functions(functions)) {
-    std::println(stderr, "boot: invalid PCI function configuration");
-    return 1;
-  }
-  const std::array attachments{
-      machine::attachment{dynamips::c7200::gt64120, controller.descriptor()},
-      machine::attachment{dynamips::c7200::rom_services, services.descriptor()},
-      machine::attachment{dynamips::c7200::nvram, nvram.descriptor()},
-      machine::attachment{dynamips::c7200::midplane_fpga,
-                          midplane.descriptor()},
-      machine::attachment{dynamips::c7200::io_fpga, io.descriptor(), 5},
-      machine::attachment{dynamips::c7200::pci_io, pcmcia.descriptor()},
-      machine::attachment{dynamips::c7200::bootflash, flash.descriptor()}};
-  let board = machine::instance::create(
-      dynamips::c7200::npe400, *rom, ios ? &*ios : nullptr, attachments,
-      stop_at_handoff ? machine::boot_mode::handoff : machine::boot_mode::run);
-  if (!board) {
-    const let &error = board.error();
-    if (const let *host = std::get_if<std::error_code>(&error.cause))
-      std::println(stderr, "boot: machine setup failed: {}", host->message());
-    else if (const let *issue = std::get_if<machine::setup_issue>(&error.cause))
-      std::println(stderr, "boot: {} (item {})", setup_message(*issue),
-                   error.item);
-    else
-      std::println(stderr, "boot: machine setup failed (category {}, item {})",
-                   error.cause.index(), error.item);
-    return 1;
-  }
+  let &services = (*router)->services();
+  let &io = (*router)->io();
+  let *board = &(*router)->board();
+  const bool ios = (*router)->has_ios();
   std::unique_ptr<dynamips::host::console_transport> transport;
   if (console_path || stdio_console) {
     let listener =
@@ -300,7 +210,7 @@ fn run(const char *rom_path, const char *ios_path,
     else
       std::println(stderr, "Console: stdio; Ctrl-C goes to IOS, Ctrl-] exits.");
   }
-  const let &model = (*board)->model();
+  const let &model = board->model();
   std::uint64_t executed = 0;
   std::chrono::steady_clock::time_point next_console_poll{};
   for (;;) {
@@ -316,7 +226,7 @@ fn run(const char *rom_path, const char *ios_path,
       if (!transport->connected())
         continue;
     }
-    const let result = (*board)->run_slice(
+    const let result = board->run_slice(
         budget ? *budget - executed : std::numeric_limits<std::uint64_t>::max(),
         slice_blocks, dump_ir);
     if (transport) {
@@ -338,11 +248,11 @@ fn run(const char *rom_path, const char *ios_path,
       if (dump_state) {
         const let *guest =
             std::get_if<jit::dispatch_error>(&result.error().cause);
-        dump_cpu(**board, io, guest ? std::optional{guest->pc} : std::nullopt);
+        dump_cpu(*board, io, guest ? std::optional{guest->pc} : std::nullopt);
       }
       if (const let *guest =
               std::get_if<jit::dispatch_error>(&result.error().cause)) {
-        const let word = (*board)->memory().fetch<std::uint32_t>({guest->pc});
+        const let word = board->memory().fetch<std::uint32_t>({guest->pc});
         if (guest->code == jit::dispatch_error_code::translation && word) {
           std::println(stderr,
                        "boot: unsupported instruction {:#010x} at PC {:#x}",
@@ -379,7 +289,7 @@ fn run(const char *rom_path, const char *ios_path,
     if (budget)
       executed += result->instructions;
     if (dump_state && result->reason == jit::stop_reason::guest_exception)
-      dump_cpu(**board, io, (*board)->cpu().cop0.registers[14]);
+      dump_cpu(*board, io, board->cpu().cop0.registers[14]);
     if (result->reason == jit::stop_reason::yielded ||
         result->reason == jit::stop_reason::guest_exception)
       continue;
@@ -387,11 +297,11 @@ fn run(const char *rom_path, const char *ios_path,
         result->reason == jit::stop_reason::completed)
       return 0;
     if (dump_ir || dump_state)
-      dump_cpu(**board, io);
+      dump_cpu(*board, io);
     std::println(
         stderr,
         "boot: instruction budget exhausted at PC {:#x}; increase --budget",
-        (*board)->cpu().pc.value);
+        board->cpu().pc.value);
     return 2;
   }
 }
@@ -399,7 +309,8 @@ fn run(const char *rom_path, const char *ios_path,
 
 export namespace dynamips::boot {
 struct options {
-  const char *rom = "stable/mips64_microcode";
+  // Null selects the ROM built into the library.
+  const char *rom = nullptr;
   const char *ios = nullptr;
   std::optional<std::uint64_t> budget;
   bool dump_ir = false;

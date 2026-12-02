@@ -10,7 +10,7 @@ import boot.application;
 
 fn main(int argc, char **argv) -> int {
   try {
-    const char *rom = "stable/mips64_microcode";
+    const char *rom = nullptr;
     const char *ios = nullptr;
     std::optional<std::string_view> console_path;
     std::optional<std::uint64_t> budget;
@@ -26,7 +26,7 @@ fn main(int argc, char **argv) -> int {
             "[--stdio | --console PATH] [--dump-state] [--dump-ir] "
             "[--stop-at-handoff]\n"
             "Boot the C7200 ROM and IOS image.\n"
-            "Default ROM: stable/mips64_microcode. No instruction limit unless "
+            "Default ROM: built in. No instruction limit unless "
             "--budget is set.\n"
             "--console listens on a raw Unix stream and waits for one client "
             "before running. Without it, console output goes to stdout.\n"

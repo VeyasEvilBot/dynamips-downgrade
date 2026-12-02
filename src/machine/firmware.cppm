@@ -5,6 +5,7 @@ module;
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <span>
@@ -98,6 +99,25 @@ public:
     let loaded = read_source(path);
     if (!loaded)
       return std::unexpected(loaded.error());
+    return parse(std::move(*loaded));
+  }
+
+  // Copies an in-memory ELF, such as firmware built into the library.
+  [[nodiscard]] static fn read(std::span<const std::byte> contents) noexcept
+      -> std::expected<image, error> {
+    if (contents.size() > max_file_size)
+      return std::unexpected(error{error_code::too_large});
+    let allocated = host::allocate_aligned(alignof(std::max_align_t),
+                                           std::max<std::size_t>(contents.size(), 1));
+    if (!allocated)
+      return std::unexpected(error{error_code::host, 0, allocated.error()});
+    std::memcpy(allocated->get(), contents.data(), contents.size());
+    return parse(host::file_buffer{std::move(*allocated), contents.size()});
+  }
+
+private:
+  [[nodiscard]] static fn parse(host::file_buffer loaded) noexcept
+      -> std::expected<image, error> {
     if (elf_version(EV_CURRENT) == EV_NONE)
       return std::unexpected(error{error_code::invalid_elf});
 
@@ -106,7 +126,7 @@ public:
     };
 
     image result;
-    result.file_ = std::move(*loaded);
+    result.file_ = std::move(loaded);
     std::unique_ptr<Elf, end_elf> elf{elf_memory(
         reinterpret_cast<char *>(result.file_.bytes.get()), result.file_.size)};
     GElf_Ehdr header{};
@@ -173,7 +193,6 @@ public:
     return result;
   }
 
-private:
   static fn suffix(std::string_view name, std::string_view ending) noexcept
       -> bool {
     if (name.size() < ending.size())

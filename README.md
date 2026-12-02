@@ -131,7 +131,8 @@ prove that other images, networking, persistence or teardown are ready.
 ## Build and run
 
 Use xmake, Clang with C++23 module support, and a C++23 standard library.
-Install libelf and libpcap development files. The xmake configuration resolves
+Install libelf, libpcap and libnsl development files; the legacy core links
+libnsl. The xmake configuration resolves
 the other declared dependencies, including AsmJit, Asio, zlib and minizip.
 The new native backend currently targets Linux amd64.
 
@@ -141,7 +142,7 @@ mise run run:ios -- /path/to/c7200-ios.zip
 
 This task builds an isolated release profile in `tools/boot-release`, leaving
 the development configuration available for clangd. ELF images are also
-accepted. `--stop-at-handoff` stops before kernel execution; `--budget N` limits
+accepted. The C7200 ROM is built into the executable; `--rom` overrides it. `--stop-at-handoff` stops before kernel execution; `--budget N` limits
 execution for diagnosis. Without a budget it runs until a stop or failure.
 Use `run:ios:dev` to run the current development configuration instead.
 `c7200-boot` and `run:c7200` remain diagnostic compatibility entry points;
