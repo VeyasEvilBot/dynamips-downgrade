@@ -71,6 +71,7 @@ constexpr fn supported(mips64::instruction_word word) noexcept -> bool {
     case 0x2a:
     case 0x2b:
     case 0x2d:
+    case 0x2f:
       return shift == 0;
     case 8:
       return rt == 0 && rd == 0 && shift == 0;

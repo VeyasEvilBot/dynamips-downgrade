@@ -56,7 +56,7 @@ fn differential() -> void {
       const let rd = static_cast<std::uint32_t>(random() & 31);
       const let immediate = static_cast<std::uint32_t>(random() & 0xffff);
       const let shift = static_cast<std::uint32_t>(random() & 31);
-      switch (random() % 18) {
+      switch (random() % 19) {
       case 0:
         words[i].bits = (9u << 26) | (rs << 21) | (rt << 16) | immediate;
         break;
@@ -110,6 +110,9 @@ fn differential() -> void {
         break;
       case 17:
         words[i].bits = (rs << 21) | (rt << 16) | (rd << 11) | 4;
+        break;
+      case 18:
+        words[i].bits = (rs << 21) | (rt << 16) | (rd << 11) | 0x2f;
         break;
       }
     }
