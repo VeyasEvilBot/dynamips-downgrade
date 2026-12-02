@@ -32,7 +32,9 @@ fn copy(std::string_view text, char *buffer, std::size_t size) noexcept
     -> std::size_t {
   if (buffer && size) {
     const let count = std::min(text.size(), size - 1);
-    std::memcpy(buffer, text.data(), count);
+    // An empty view may have a null data pointer, which memcpy forbids.
+    if (count)
+      std::memcpy(buffer, text.data(), count);
     buffer[count] = '\0';
   }
   return text.size();
