@@ -515,10 +515,12 @@ public:
     return read<T, Order, access_kind::execute>(address);
   }
 
-  [[nodiscard]] fn cache_index(virtual_address address) noexcept
+  [[nodiscard]] fn cache_maintenance(virtual_address address, bool hit) noexcept
       -> std::expected<void, fault> {
-    // Direct kernel indices select cache lines even beyond installed RAM.
-    if (address.value >= 0xffffffff80000000ULL &&
+    // The D-cache is coherent with guest RAM and DMA, with no dirty lines.
+    // Hit operations still translate the operand. Direct segment index
+    // operations select a line even beyond installed RAM.
+    if (!hit && address.value >= 0xffffffff80000000ULL &&
         address.value < 0xffffffffc0000000ULL)
       return {};
     if (lookup<access_kind::read>(address))

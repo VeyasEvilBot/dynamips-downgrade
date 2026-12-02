@@ -1968,11 +1968,11 @@ fn unsigned_word_load() -> void {
   }
 }
 
-fn indexed_cache_maintenance() -> void {
+fn cache_maintenance() -> void {
   namespace mem = jit::memory;
   let compiler = amd64::compiler::create();
   require(compiler.has_value(), "create cache maintenance compiler");
-  for (const std::uint32_t operation : {0u, 1u, 0x0bu, 0x16u, 0x17u}) {
+  for (const std::uint32_t operation : {0u, 1u, 0x0bu, 0x11u, 0x16u, 0x17u}) {
     alignas(std::max_align_t) std::array<std::byte, 8192> storage;
     std::pmr::monotonic_buffer_resource arena{storage.data(), storage.size(),
                                               std::pmr::null_memory_resource()};
@@ -1983,19 +1983,23 @@ fn indexed_cache_maintenance() -> void {
     let block = mips::translate(words, {0x1000}, arena);
     require(block && block->info().instruction_count == 2 &&
                 ir::optimize(*block, ir::fold_constants).has_value(),
-            "indexed cache maintenance forms an explicit block boundary");
+            "cache maintenance forms an explicit block boundary");
     let native = compiler->compile(*block, arena);
-    require(native.has_value(), "compile indexed cache maintenance");
+    require(native.has_value(), "compile cache maintenance");
     std::array<std::uint64_t, 32> state{};
     std::array<std::byte, mem::page_size> ram{};
     let memory = mem::address_space::create(ram, 2);
     require(memory.has_value(), "create cache address translation space");
     state[1] = 0xffffffff80001000ULL;
     const let result = native->run(state, **memory);
-    require(result && *result == 0x1008 && state[2] == 7 &&
-                state[1] == 0xffffffff80001000ULL,
-            "indexed maintenance requires no mapped address and preserves "
-            "registers");
+    if (operation == 17)
+      require(!result && result.error().access.reason == mem::fault_reason::unmapped &&
+                  result.error().access.address.value == 0xffffffff80000fffULL,
+              "hit invalidate translates even a direct segment address");
+    else
+      require(result && *result == 0x1008 && state[2] == 7 &&
+                  state[1] == 0xffffffff80001000ULL,
+              "indexed maintenance requires no mapped address and preserves registers");
     state[1] = 0x4000;
     const let invalid = native->run(state, **memory);
     require(!invalid && invalid.error().pc == 0x1004 &&
@@ -3739,7 +3743,7 @@ fn main(int argc, char **argv) -> int {
   cop1_memory_transfers();
   linked_word_operations();
   unsigned_word_load();
-  indexed_cache_maintenance();
+  cache_maintenance();
   hilo_arithmetic();
   hilo_transfers();
   checked_addition();

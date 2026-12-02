@@ -511,9 +511,10 @@ private:
     }
   }
 
-  static fn cache_index(execution_context *context,
-                         std::uint64_t address) noexcept -> void {
-    const let result = context->memory->cache_index({address});
+  static fn cache_maintenance(execution_context *context,
+                              std::uint64_t address,
+                              std::uint32_t operation) noexcept -> void {
+    const let result = context->memory->cache_maintenance({address}, operation == 17);
     if (!result) {
       context->fault = result.error();
       context->failed = true;
@@ -811,7 +812,7 @@ public:
             if ((node.op >= ir::opcode::load8_signed &&
                  node.op <= ir::opcode::store64) ||
                 node.op == ir::opcode::tlb_operation ||
-                node.op == ir::opcode::cache_index)
+                node.op == ir::opcode::cache_maintenance)
               guarded_sources[node.source_index] = 1;
         // An exclusive merge pair may read once after proving both accesses
         // use one cached page. Every fallback retains the first partial write.
@@ -1450,7 +1451,7 @@ public:
             values[i] = *input;
             continue;
           }
-          if (node.op == ir::opcode::cache_index) {
+          if (node.op == ir::opcode::cache_maintenance) {
             uses_memory = true;
             const let address = operand(node.data.inputs.left);
             if (!address)
@@ -1459,13 +1460,14 @@ public:
             if (const let e = checkpoint(node.source_index))
               return failure(e, i);
             if (const let status = output.invoke(
-                    &call, asmjit::Imm{&compiled_block::cache_index},
+                    &call, asmjit::Imm{&compiled_block::cache_maintenance},
                     asmjit::FuncSignature::build<
                         void, compiled_block::execution_context *,
-                        std::uint64_t>()))
+                        std::uint64_t, std::uint32_t>()))
               return failure(status, i);
             call->setArg(0, context);
             call->setArg(1, *address);
+            call->setArg(2, asmjit::Imm{node.slot.index});
             memory_instruction = true;
             if (const let emitted = check_memory(node))
               return failure(emitted, i);
@@ -2223,7 +2225,7 @@ public:
           case ir::opcode::trap_equal:
           case ir::opcode::tlb_operation:
           case ir::opcode::memory_barrier:
-          case ir::opcode::cache_index:
+          case ir::opcode::cache_maintenance:
           case ir::opcode::exception_return:
           case ir::opcode::syscall:
           case ir::opcode::breakpoint:
@@ -2336,7 +2338,7 @@ public:
                        node.op == ir::opcode::read_cop0 ||
                        node.op == ir::opcode::read_cop0_64 ||
                        node.op == ir::opcode::tlb_operation ||
-                       node.op == ir::opcode::cache_index;
+                       node.op == ir::opcode::cache_maintenance;
               });
           if (!cpu_exit) {
             const let ordered_successor = region_index + 1 < blocks.size()

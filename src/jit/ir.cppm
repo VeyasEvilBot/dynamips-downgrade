@@ -39,7 +39,7 @@ enum class opcode : std::uint8_t {
   syscall,
   memory_barrier,
   tlb_operation,
-  cache_index,
+  cache_maintenance,
   exception_return,
   constant,
   alias,
@@ -139,7 +139,7 @@ constexpr fn is_pure(opcode op) noexcept -> bool {
 
 constexpr fn produces_value(opcode op) noexcept -> bool {
   return op != opcode::tlb_operation && op != opcode::memory_barrier &&
-         op != opcode::cache_index && op != opcode::multiply_unsigned32 &&
+         op != opcode::cache_maintenance && op != opcode::multiply_unsigned32 &&
          op != opcode::multiply32 && op != opcode::divide_signed32 &&
          op != opcode::divide_unsigned32 && op != opcode::exception_return &&
          op != opcode::write_hilo && op != opcode::syscall &&
@@ -187,12 +187,32 @@ union payload {
 
 // The R5000 secondary-page operation uses the same coherent-cache path as
 // indexed maintenance.
-constexpr fn supported_cache_operation(unsigned operation) noexcept -> bool {
-  return operation <= 1 || operation == 0x0b || operation == 0x16 ||
-         operation == 0x17;
+enum class tlb_action : std::uint32_t { read, write_indexed, probe };
+
+constexpr fn cache_operation_name(std::uint32_t operation) noexcept
+    -> std::string_view {
+  switch (operation) {
+  case 0:
+    return "index.invalidate.i";
+  case 1:
+    return "index.writeback.invalidate.d";
+  case 11:
+    return "index.store.tag.s";
+  case 17:
+    return "hit.invalidate.d";
+  case 22:
+    return "page.invalidate.t";
+  case 23:
+    return "page.invalidate.s";
+  default:
+    return {};
+  }
 }
 
-enum class tlb_action : std::uint32_t { read, write_indexed, probe };
+constexpr fn supported_cache_operation(std::uint32_t operation) noexcept
+    -> bool {
+  return !cache_operation_name(operation).empty();
+}
 
 struct node {
   payload data;
@@ -220,12 +240,12 @@ struct node {
         {.immediate = 0}, source, {}, opcode::memory_barrier, width::bits64};
   }
 
-  static constexpr fn cache_index(std::uint32_t operation, value_id address,
+  static constexpr fn cache_maintenance(std::uint32_t operation, value_id address,
                                    std::uint32_t source) noexcept -> node {
     return {{.inputs = {address, {}}},
             source,
             {static_cast<std::uint16_t>(operation)},
-            opcode::cache_index,
+            opcode::cache_maintenance,
             width::bits64};
   }
 
@@ -868,7 +888,7 @@ private:
       if (current.type != width::bits64 || current.data.immediate > 2)
         return fail(error_code::invalid_operand);
       break;
-    case opcode::cache_index:
+    case opcode::cache_maintenance:
       if (current.type != width::bits64)
         return fail(error_code::invalid_type);
       if (!supported_cache_operation(current.slot.index) ||
@@ -1054,14 +1074,10 @@ private:
       case opcode::memory_barrier:
         out = std::format_to(out, "  fence memory");
         break;
-      case opcode::cache_index:
-        out =
-            std::format_to(out, "  cache.index.{} %v{}",
-                           current.slot.index == 0    ? "invalidate.i"
-                           : current.slot.index == 1  ? "writeback.invalidate.d"
-                           : current.slot.index == 11 ? "store.tag.s"
-                                                      : "page.invalidate.t",
-                           current.data.inputs.left.index);
+      case opcode::cache_maintenance:
+        out = std::format_to(out, "  cache.{} %v{}",
+                             cache_operation_name(current.slot.index),
+                             current.data.inputs.left.index);
         break;
       case opcode::exception_return:
         out = std::format_to(out, "  return.exception");

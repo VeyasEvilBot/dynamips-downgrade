@@ -524,7 +524,7 @@ struct error {
       if (!address)
         return failed(address.error());
       if (let maintained =
-              result.append(ir::node::cache_index(rt, *address, source));
+              result.append(ir::node::cache_maintenance(rt, *address, source));
           !maintained)
         return failed(maintained.error());
       continue;
