@@ -185,6 +185,13 @@ union payload {
   operands inputs;
 };
 
+// The R5000 secondary-page operation uses the same coherent-cache path as
+// indexed maintenance.
+constexpr fn supported_cache_operation(unsigned operation) noexcept -> bool {
+  return operation <= 1 || operation == 0x0b || operation == 0x16 ||
+         operation == 0x17;
+}
+
 enum class tlb_action : std::uint32_t { read, write_indexed, probe };
 
 struct node {
@@ -864,8 +871,7 @@ private:
     case opcode::cache_index:
       if (current.type != width::bits64)
         return fail(error_code::invalid_type);
-      if ((current.slot.index > 1 && current.slot.index != 11 &&
-           current.slot.index != 22) ||
+      if (!supported_cache_operation(current.slot.index) ||
           !operand_valid(current.data.inputs.left))
         return fail(error_code::invalid_operand);
       break;
