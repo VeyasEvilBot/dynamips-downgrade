@@ -5,6 +5,7 @@ module;
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <span>
 #include <dynamips/macros.h>
@@ -89,11 +90,23 @@ public:
   fn reset() noexcept -> void {
     bridge_config_ = {};
     pci_address_ = {};
-    interrupt_mask_ = 0;
+    interrupt_mask_ = interrupt_cause_ = 0;
     device_decode_ = {};
+    dma_channels_ = {};
+    update_interrupt();
     for (const let &function : std::span{functions_}.first(function_count_))
       if (const let &hook = function.lifecycle; hook.reset)
         hook.reset(hook.context);
+  }
+
+  fn attach_dma_memory(jit::memory::address_space &memory) noexcept -> void {
+    dma_memory_ = &memory;
+  }
+
+  fn disconnect_devices() noexcept -> void {
+    dma_memory_ = nullptr;
+    functions_ = {};
+    function_count_ = 0;
   }
 
   // Configure while stopped; borrowed definitions outlive the controller.
@@ -174,6 +187,12 @@ public:
              },
              [](void *context) noexcept {
                return static_cast<gt64120 *>(context)->service();
+             },
+             [](void *context, jit::devices::interrupt_line line) noexcept {
+               let &self = *static_cast<gt64120 *>(context);
+               self.interrupt_.update(false);
+               self.interrupt_ = line;
+               self.update_interrupt();
              }}};
   }
 
@@ -182,6 +201,9 @@ public:
   }
 
   fn service() noexcept -> std::expected<void, std::error_code> {
+    const let copied = service_dma();
+    if (!copied)
+      return copied;
     for (const let &function : std::span{functions_}.first(function_count_))
       if (const let &hook = function.lifecycle; hook.service)
         if (const let result = hook.service(hook.context); !result)
@@ -193,13 +215,104 @@ private:
   jit::memory::physical_address base_;
   galileo_model model_;
   std::array<std::uint32_t, 2> pci_address_{};
-  std::uint32_t interrupt_mask_ = 0;
+  std::uint32_t interrupt_mask_ = 0, interrupt_cause_ = 0;
   std::array<std::uint32_t, 4> device_decode_{};
+  jit::devices::interrupt_line interrupt_{};
+  jit::memory::address_space *dma_memory_ = nullptr;
+  static constexpr std::uint32_t dma_unchained = 0x0200;
+  static constexpr std::uint32_t dma_enable = 0x1000;
+  static constexpr std::uint32_t dma_fetch = 0x2000;
+  static constexpr std::uint32_t dma_active = 0x4000;
+  static constexpr std::uint32_t dma_abort = 0x100000;
+
+  enum dma_register : std::size_t { count, source, destination, next, control };
+
+  using dma_channel = std::array<std::uint32_t, 5>;
+  std::array<dma_channel, 4> dma_channels_{};
   std::span<const pci_bridge_definition> bridges_;
   std::array<std::array<std::uint32_t, 27>, 8> bridge_config_{};
   std::array<pci_function, 8> functions_{};
   std::size_t function_count_ = 0;
   jit::memory::device endpoint_, pci_memory_;
+
+  fn update_interrupt() noexcept -> void {
+    interrupt_.update((interrupt_cause_ & interrupt_mask_) != 0);
+  }
+
+  static fn is_dma_offset(std::uint64_t offset) noexcept -> bool {
+    return offset >= 0x800 && offset < 0x850 && offset % 4 == 0;
+  }
+
+  // The GT64120 fetches the four descriptor words in little-endian order.
+  fn fetch_record(dma_channel &channel) noexcept -> bool {
+    const let address = channel[next];
+    if (!address || (address & 3))
+      return false;
+    const let bytes = dma_memory_->read_physical({address}, 16);
+    if (!bytes)
+      return false;
+    std::memcpy(channel.data(), bytes->data(), bytes->size());
+    if constexpr (std::endian::native == std::endian::big)
+      for (std::size_t i = 0; i < control; i++)
+        channel[i] = std::byteswap(channel[i]);
+    channel[control] &= ~dma_fetch;
+    return true;
+  }
+
+  fn service_dma() noexcept -> std::expected<void, std::error_code> {
+    for (std::size_t i = 0; i < dma_channels_.size(); i++) {
+      let &channel = dma_channels_[i];
+      let &command = channel[control];
+      // Bound the work on a linked list at each service boundary.
+      for (unsigned records = 0; records < 16 && (command & dma_active);
+           records++) {
+        if ((command & dma_fetch) && !fetch_record(channel))
+          return std::unexpected(std::make_error_code(std::errc::bad_address));
+        if (!(command & dma_enable)) {
+          command &= ~dma_active;
+          break;
+        }
+        const let length = channel[count] & 0xffff;
+        if (length) {
+          const let bytes =
+              dma_memory_->read_physical({channel[source]}, length);
+          if (!bytes ||
+              !dma_memory_->write_physical({channel[destination]}, *bytes))
+            return std::unexpected(
+                std::make_error_code(std::errc::bad_address));
+        }
+        if (!(command & dma_unchained) && channel[next]) {
+          command |= dma_fetch;
+        } else {
+          command &= ~(dma_enable | dma_active);
+          interrupt_cause_ |= 1u << (4 + i);
+          update_interrupt();
+        }
+      }
+    }
+    return {};
+  }
+
+  fn write_dma(std::uint64_t offset, std::uint32_t value) noexcept
+      -> std::expected<void, jit::memory::device_error> {
+    if (!dma_memory_)
+      return std::unexpected(jit::memory::device_error::bus);
+    const let reg = (offset - 0x800) >> 4;
+    let &channel = dma_channels_[(offset >> 2) & 3];
+    if (reg != control) {
+      channel[reg] = value;
+      return {};
+    }
+    if ((value & (dma_enable | dma_fetch)) && (value & 0x3d))
+      return std::unexpected(jit::memory::device_error::bus);
+    let command = value & ~(dma_active | dma_abort);
+    if (value & dma_abort)
+      command &= ~(dma_enable | dma_fetch);
+    if (command & (dma_enable | dma_fetch))
+      command |= dma_active;
+    channel[control] = command;
+    return {};
+  }
 
   struct decoded_bar {
     jit::memory::device *endpoint;
@@ -356,6 +469,8 @@ private:
     if (let *decoded = self.device_decode(offset)) {
       return *decoded;
     }
+    if (is_dma_offset(offset) && self.dma_memory_)
+      return self.dma_channels_[(offset >> 2) & 3][(offset - 0x800) >> 4];
     switch (offset) {
     // Decode-window setup retains the legacy read-zero/write-ignore behavior.
     case 0x048:
@@ -396,7 +511,6 @@ private:
     case 0x40c:
     case 0x410:
     case 0x41c:
-    case 0xc18:
     case 0xc98:
     case 0xc9c:
       return 0;
@@ -415,6 +529,8 @@ private:
       return 0xfff;
     case 0xc00:
       return 0x8001;
+    case 0xc18:
+      return self.interrupt_cause_;
     case 0xc1c:
       return self.interrupt_mask_;
     case 0xcf0:
@@ -444,13 +560,20 @@ private:
       *decoded = static_cast<std::uint32_t>(value);
       return {};
     }
+    if (is_dma_offset(offset))
+      return self.write_dma(offset, static_cast<std::uint32_t>(value));
     switch (offset) {
     case 0x864:
       if (value != 0)
         return std::unexpected(jit::memory::device_error::bus);
       return {};
+    case 0xc18:
+      self.interrupt_cause_ &= static_cast<std::uint32_t>(value);
+      self.update_interrupt();
+      return {};
     case 0xc1c:
       self.interrupt_mask_ = static_cast<std::uint32_t>(value);
+      self.update_interrupt();
       return {};
     case 0xcf0:
       self.pci_address_[1] = static_cast<std::uint32_t>(value);
