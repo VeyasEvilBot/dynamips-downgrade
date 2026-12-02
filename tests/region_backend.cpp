@@ -310,6 +310,50 @@ fn selected_path(const amd::compiler &compiler, bool likely = false) -> void {
 constexpr fn jump_to(std::uint64_t target) -> std::uint32_t {
   return 0x08000000u | static_cast<std::uint32_t>((target >> 2) & 0x3ffffff);
 }
+
+// The taken arm of the middle block returns to the root, off the recorded
+// path. The region keeps running instead of exiting there.
+fn root_exit(const amd::compiler &compiler) -> void {
+  fixture f{compiler};
+  f.add(0x1000, std::array{0x24210001u, jump_to(0x3000), 0x24a50001u});
+  f.add(0x3000, std::array{0x1423f7ffu, 0x24c60001u});
+  f.add(0x3008, std::array{jump_to(0x7000), 0u});
+  let native = f.compile(true);
+  for (const std::uint64_t limit : {5ULL, 100ULL})
+    for (const std::uint64_t budget : {0ULL, 4ULL, 5ULL, 9ULL, 26ULL, 27ULL,
+                                       100ULL, 1000ULL})
+      for (const std::uint32_t blocks : {1u, 2u, 3u, 10u, 11u, 64u, 65u,
+                                         300u})
+        for (const std::uint64_t deadline :
+             {1ULL, 8ULL, 27ULL, 200ULL, 0xffffffffffffffffULL}) {
+          cpu::state actual{};
+          actual.registers[3] = limit;
+          let expected = actual;
+          const let result = native.execute(
+              actual.registers, *f.memory, &actual.cop0, &actual.hilo,
+              &actual.cop1, f.code(), budget, blocks, deadline);
+          require(result.has_value(), "execute a root exit");
+          actual.cop0.advance_cycles(result->instructions -
+                                     result->accounted_instructions);
+          const let reference =
+              run_reference(f, expected, 0x1000, budget, blocks, deadline);
+          require(result->next_pc == reference.pc &&
+                      result->instructions == reference.instructions &&
+                      result->blocks == reference.blocks &&
+                      actual.registers == expected.registers &&
+                      actual.cop0.registers == expected.cop0.registers &&
+                      actual.cop0.half_cycle == expected.cop0.half_cycle,
+                  "root exits preserve budgets, block limits and deadlines");
+        }
+  cpu::state state{};
+  state.registers[3] = 100;
+  const let result =
+      native.execute(state.registers, *f.memory, &state.cop0, &state.hilo,
+                     &state.cop1, f.code(), 1000, 1000);
+  require(result && result->next_pc == 0x7000 && result->blocks == 201 &&
+              result->instructions == 502 && state.registers[1] == 100,
+          "a root exit continues past 64 blocks within one call");
+}
 fn contextual_calls(const amd::compiler &compiler, std::uint64_t base)
     -> void {
   fixture f{compiler};
@@ -664,6 +708,7 @@ fn main() -> int {
   second_instance_code_write(*compiler);
   selected_path(*compiler);
   selected_path(*compiler, true);
+  root_exit(*compiler);
   indirect_snapshots(*compiler, true);
   faulting_return(*compiler, true);
   code_write_guard(*compiler, true);

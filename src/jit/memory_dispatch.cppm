@@ -194,7 +194,8 @@ public:
               : entry.code->execute(
                     native, code_ranges(entry), budget - result.instructions,
                     static_cast<std::uint32_t>(
-                        std::min<std::size_t>(64, block_limit - result.blocks)),
+                        std::min<std::size_t>(amd64::compiled_block::max_blocks,
+                                              block_limit - result.blocks)),
                     cycle_limit, memory::range_stability::stable,
                     &entry.bounds);
       if (!executed)
@@ -870,12 +871,17 @@ private:
     std::expected<native_block, dispatch_error> native =
         std::unexpected(dispatch_error{dispatch_error_code::translation, pc});
     if (trace) {
+      // An observed path follows the hot successor even when it leaves a
+      // local loop; local loop traces remain the fallback.
+      let region = compile_region(entry, state, pc);
+      if (!region || *region)
+        return region;
       let promoted = compile_native_trace(std::span{words}.first(count), {pc},
                                            compiler_, scratch_);
       if (!promoted)
         return std::unexpected(promoted.error());
       if (!*promoted)
-        return compile_region(entry, state, pc);
+        return false;
       native = std::move(**promoted);
     } else if (!cold) {
       native = compile_native_block(std::span{words}.first(count), {pc},

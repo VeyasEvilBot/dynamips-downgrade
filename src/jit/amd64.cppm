@@ -137,6 +137,11 @@ class compiled_block {
   };
 
 public:
+  // Dynamic blocks one native call may run. Regions cannot change interrupt
+  // state without exiting, so callers pass their own service boundary; this
+  // keeps 32-bit slot counters exact at 65 slots per block.
+  static constexpr std::uint32_t max_blocks = 1u << 16;
+
   // One CPU owner; the borrowed state and memory outlive the session.
   // Reuse across native calls, never across simultaneous executions.
   class execution_session {
@@ -302,7 +307,7 @@ private:
     }
     context.writes.modified = false;
     context.budget = budget;
-    context.block_limit = std::min<std::uint32_t>(64, blocks);
+    context.block_limit = std::min(blocks, max_blocks);
     context.cycle_limit = cycle_limit;
     const let monitor = context.memory->monitor_writes(
         guards_writes_ ? &context.writes : nullptr,
@@ -2303,9 +2308,13 @@ public:
                 [&](std::uint64_t pc) -> std::optional<std::size_t> {
               if (path_only) {
                 const let target = ordered_successor;
-                return blocks[target].info().start_pc == pc
-                           ? std::optional{target}
-                           : std::nullopt;
+                if (blocks[target].info().start_pc == pc)
+                  return target;
+                // A direct exit back to the root restarts the path; every
+                // block still checks its own exits by PC.
+                if (blocks.front().info().start_pc == pc)
+                  return std::size_t{0};
+                return std::nullopt;
               }
               for (std::size_t target = 0; target < blocks.size(); target++)
                 if (blocks[target].info().start_pc == pc)
