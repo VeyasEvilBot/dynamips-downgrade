@@ -126,6 +126,9 @@ class compiled_block {
     std::uint32_t region = 0;
     std::uint64_t budget = UINT64_MAX;
     std::uint64_t cycle_limit = UINT64_MAX;
+    // Hands an inline access address to its slow helper, so the fast path
+    // need not keep it live across the call.
+    std::uint64_t slow_address = 0;
     std::optional<std::uint64_t> trap_pc{};
     memory::fault fault{};
     bool annulled_slot = false;
@@ -1083,12 +1086,9 @@ public:
           const let offset = output.newUInt64();
           if (errors.code)
             return errors.code;
-          if (bytes > 1 && aligned) {
-            if (const let error = output.test(address, asmjit::Imm{bytes - 1}))
-              return error;
-            if (const let error = output.jnz(slow))
-              return error;
-          }
+          // Misaligned low bits survive the mask, so the tag cannot match.
+          const std::int32_t tag_mask =
+              -4096 | static_cast<std::int32_t>(aligned ? bytes - 1 : 0);
           if (const let error = output.mov(index, address))
             return error;
           if (const let error = output.shr(index, 12))
@@ -1109,9 +1109,9 @@ public:
             return error;
           if (const let error = output.mov(tag, address))
             return error;
-          if (const let error = output.and_(tag, asmjit::Imm{-4096}))
+          if (const let error = output.and_(tag, asmjit::Imm{tag_mask}))
             return error;
-          if (const let error = output.or_(tag, 1))
+          if (const let error = output.add(tag, 1))
             return error;
           if (const let error = output.cmp(
                   tag, asmjit::x86::Mem{index,
@@ -1179,12 +1179,6 @@ public:
             return asmjit::x86::Mem{store, static_cast<std::int32_t>(offset),
                                     8};
           };
-          if (bytes > 1) {
-            if (const let error = output.test(address, asmjit::Imm{bytes - 1}))
-              return error;
-            if (const let error = output.jnz(slow))
-              return error;
-          }
           if (const let error = output.mov(
                   store,
                   asmjit::x86::Mem{
@@ -1205,9 +1199,10 @@ public:
             return error;
           if (const let error = output.mov(tag, address))
             return error;
-          if (const let error = output.and_(tag, asmjit::Imm{-4096}))
+          if (const let error = output.and_(
+                  tag, asmjit::Imm{-4096 | static_cast<std::int32_t>(bytes - 1)}))
             return error;
-          if (const let error = output.or_(tag, 1))
+          if (const let error = output.add(tag, 1))
             return error;
           if (const let error = output.cmp(
                   tag, asmjit::x86::Mem{index,
@@ -1646,8 +1641,21 @@ public:
                                     node.op == ir::opcode::store32 ||
                                     node.op == ir::opcode::store64;
             const let loaded = output.newLabel();
+            asmjit::x86::Gp argument = *address;
             if (errors.code)
               return failure(errors.code, i);
+            const asmjit::x86::Mem slow_address{
+                context,
+                offsetof(compiled_block::execution_context, slow_address), 8};
+            const let reload = [&]() -> asmjit::Error {
+              argument = output.newUInt64();
+              if (errors.code)
+                return errors.code;
+              return output.mov(argument, slow_address);
+            };
+            if (fast_load || fast_store)
+              if (const let error = output.mov(slow_address, *address))
+                return failure(error, i);
             if (ir::produces_value(node.op)) {
               const let result = output.newUInt64();
               if (errors.code)
@@ -1673,6 +1681,8 @@ public:
                 if (const let error = output.jmp(loaded))
                   return failure(error, i);
                 if (const let error = output.bind(slow))
+                  return failure(error, i);
+                if (const let error = reload())
                   return failure(error, i);
               }
               const let target =
@@ -1721,6 +1731,8 @@ public:
                   return failure(error, i);
                 if (const let error = output.bind(slow))
                   return failure(error, i);
+                if (const let error = reload())
+                  return failure(error, i);
               }
               const let target =
                   node.op == ir::opcode::store64_left
@@ -1750,7 +1762,7 @@ public:
               call->setArg(2, *value);
             }
             call->setArg(0, context);
-            call->setArg(1, *address);
+            call->setArg(1, argument);
             memory_instruction = true;
             if (const let emitted = check_memory(node))
               return failure(emitted, i);

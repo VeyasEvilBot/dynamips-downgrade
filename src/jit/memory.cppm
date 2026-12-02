@@ -264,7 +264,7 @@ public:
     return result;
   }
 
-  static constexpr std::size_t first_level_entries = 256;
+  static constexpr std::size_t first_level_entries = 4096;
   static constexpr std::size_t second_level_entries = 4096;
   address_space(const address_space &) = delete;
   fn operator=(const address_space &) -> address_space & = delete;
