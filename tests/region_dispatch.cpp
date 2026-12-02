@@ -18,6 +18,8 @@ import jit.dispatch;
 import jit.mips64;
 
 namespace {
+// Small caches and the promotion point these fixtures were calibrated for.
+constexpr jit::dispatch_tuning calibrated{8192, 2047};
 namespace mem = jit::memory;
 constexpr let rwx =
     mem::permission::read | mem::permission::write | mem::permission::execute;
@@ -52,7 +54,7 @@ struct fixture {
     put(0xd000, {0x24630003, 0x03e00008, 0});
     require(memory->map_ram({0x11000}, {2 * mem::page_size}, rwx).has_value(),
             "writable leaf alias");
-    let created = jit::memory_dispatcher::create(*memory);
+    let created = jit::memory_dispatcher::create(*memory, 0, calibrated);
     require(created.has_value(), "create region dispatcher");
     dispatch = std::move(*created);
     cpu.pc = {0x1000};
@@ -130,7 +132,7 @@ fn internal_context_cycle() -> void {
               .has_value(),
           "map an actual Compare interrupt handler");
   f.put(0xffffffff80000180ULL, {0x26940001});
-  let scalar = jit::memory_dispatcher::create(*f.memory, UINT16_MAX);
+  let scalar = jit::memory_dispatcher::create(*f.memory, UINT16_MAX, calibrated);
   require(scalar.has_value(), "create a scalar cold-block dispatcher control");
   for (const bool half : {false, true})
     for (const let count : {0u, 0xfffffffdu})
@@ -474,7 +476,7 @@ fn cpu_source_alias(bool cached_disjoint) -> void {
   source.state.registers[8] = encoded(1);
   source.state.registers[10] = encoded(1);
   other.registers[10] = encoded(1);
-  let created = jit::memory_dispatcher::create(*memory);
+  let created = jit::memory_dispatcher::create(*memory, 0, calibrated);
   require(created.has_value(), "create CPU-source dispatcher");
   let dispatch = std::move(*created);
   let &warm_state = cached_disjoint ? other : source.state;
@@ -529,7 +531,7 @@ fn skewed_source_versions() -> void {
         std::pair{0xa004u, 0u}})
     require(memory->store<std::uint32_t>({address}, word).has_value(),
             "install separated fragments of one skewed virtual page");
-  let created = jit::memory_dispatcher::create(*memory);
+  let created = jit::memory_dispatcher::create(*memory, 0, calibrated);
   require(created.has_value(), "create skewed-source dispatcher");
   let dispatch = std::move(*created);
   jit::mips64::state cpu{};

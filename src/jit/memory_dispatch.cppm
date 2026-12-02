@@ -25,20 +25,26 @@ import jit.exceptions;
 import jit.count_batch;
 
 export namespace jit {
+// Dispatcher sizing. The defaults keep the IOS working set resident, since
+// recompiling evicted entries costs more than the table, and promote only
+// entries that stay hot, since region compiles are costly.
+struct dispatch_tuning {
+  // Entries, rounded up to a power-of-two number of four-way sets.
+  std::size_t cache_capacity = 65536;
+  // Native calls before an entry is promoted to a region.
+  std::uint16_t trace_threshold = 8191;
+};
+
 // One owner. Exact source validation permits writable code and physical
 // aliases. A monitored code write or MMIO effect exits before the next
 // instruction, after the current instruction's architectural writes commit.
 class memory_dispatcher {
 public:
-  // Keep hot loops resident when unrelated guest PCs share an index.
-  static constexpr std::size_t cache_capacity = 8192;
   static constexpr std::size_t cache_ways = 4;
-  static constexpr std::size_t cache_sets = cache_capacity / cache_ways;
-  static_assert(cache_capacity % cache_ways == 0 &&
-                std::has_single_bit(cache_sets));
 
   [[nodiscard]] static fn create(memory::address_space &memory,
-                                  std::uint16_t cold_threshold = 0) noexcept
+                                  std::uint16_t cold_threshold = 0,
+                                  dispatch_tuning tuning = {}) noexcept
       -> std::expected<std::unique_ptr<memory_dispatcher>, dispatch_error> {
     let compiler = amd64::compiler::create();
     if (!compiler)
@@ -46,7 +52,8 @@ public:
           dispatch_error_code::compilation, 0, {}, {}, compiler.error()});
     try {
       return std::unique_ptr<memory_dispatcher>{
-          new memory_dispatcher{memory, std::move(*compiler), cold_threshold}};
+          new memory_dispatcher{memory, std::move(*compiler), cold_threshold,
+                                tuning}};
     } catch (const std::bad_alloc &) {
       return std::unexpected(
           dispatch_error{dispatch_error_code::out_of_memory, 0});
@@ -165,7 +172,7 @@ public:
         result.compiled += *warmed;
       }
       if (!entry.cold && !entry.tracing_attempted &&
-          memory_.may_speculate_translation() && entry.hits++ >= 2047 &&
+          memory_.may_speculate_translation() && entry.hits++ >= trace_threshold_ &&
           budget - result.instructions >= 64 &&
           block_limit - result.blocks > 1) {
         entry.tracing_attempted = true;
@@ -356,18 +363,24 @@ private:
   };
 
   const std::uint16_t cold_threshold_;
+  const std::uint16_t trace_threshold_;
   std::uint64_t slice_ = 0;
   std::size_t region_compilations_ = 0, largest_region_ = 0;
   memory::address_space &memory_;
   amd64::compiler compiler_;
-  std::array<cache_set, cache_sets> cache_{};
+  std::vector<cache_set> cache_;
+  const std::size_t set_mask_ = cache_.size() - 1;
   alignas(std::max_align_t) std::array<std::byte, 64 * 1024> scratch_;
   alignas(std::max_align_t) std::array<std::byte, 512 * 1024> region_scratch_;
 
   memory_dispatcher(memory::address_space &memory, amd64::compiler compiler,
-                    std::uint16_t cold_threshold) noexcept
-      : cold_threshold_(cold_threshold), memory_(memory),
-        compiler_(std::move(compiler)) {}
+                    std::uint16_t cold_threshold, dispatch_tuning tuning)
+      : cold_threshold_(cold_threshold),
+        trace_threshold_(tuning.trace_threshold), memory_(memory),
+        compiler_(std::move(compiler)),
+        cache_(std::bit_ceil(
+            (std::max(tuning.cache_capacity, cache_ways) + cache_ways - 1) /
+            cache_ways)) {}
 
   [[gnu::cold, gnu::noinline]] fn interpret(const cached_block &entry,
                                              mips64::state &state) noexcept
@@ -395,7 +408,7 @@ private:
   }
 
   [[gnu::noinline]] fn select(std::uint64_t pc) noexcept -> cached_block & {
-    const let index = ((pc >> 2) ^ (pc >> 14) ^ (pc >> 26)) & (cache_sets - 1);
+    const let index = ((pc >> 2) ^ (pc >> 14) ^ (pc >> 26)) & set_mask_;
     let &set = cache_[index];
     for (let &entry : set.entries)
       if ((entry.code || entry.cold) && entry.pc == pc)
@@ -426,7 +439,7 @@ private:
       -> bool {
     const let tail = pc + 4;
     const let index =
-        ((tail >> 2) ^ (tail >> 14) ^ (tail >> 26)) & (cache_sets - 1);
+        ((tail >> 2) ^ (tail >> 14) ^ (tail >> 26)) & set_mask_;
     for (const let &entry : cache_[index].entries)
       if ((entry.code || entry.cold) && entry.pc == tail)
         return entry.instructions >= 4;
@@ -553,7 +566,7 @@ private:
   }
 
   fn find_cached(std::uint64_t pc) noexcept -> cached_block * {
-    const let index = ((pc >> 2) ^ (pc >> 14) ^ (pc >> 26)) & (cache_sets - 1);
+    const let index = ((pc >> 2) ^ (pc >> 14) ^ (pc >> 26)) & set_mask_;
     for (let &candidate : cache_[index].entries)
       if ((candidate.code || candidate.cold) && candidate.pc == pc)
         return &candidate;

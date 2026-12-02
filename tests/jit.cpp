@@ -2549,7 +2549,8 @@ fn conflicting_code_blocks() -> void {
                 .has_value(),
         "map and populate conflicting executable aliases");
   }
-  let dispatch = jit::memory_dispatcher::create(**memory);
+  // The colliding PCs above share a set in an 8192-entry cache.
+  let dispatch = jit::memory_dispatcher::create(**memory, 0, {8192});
   require(dispatch.has_value(), "create conflicting code dispatcher");
   mips::state state{};
   for (unsigned pass = 0; pass < 3; pass++)

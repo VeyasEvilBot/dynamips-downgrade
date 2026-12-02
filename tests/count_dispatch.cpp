@@ -20,6 +20,8 @@ import jit.memory_dispatch;
 import jit.mips64;
 
 namespace {
+// Small caches and the promotion point these fixtures were calibrated for.
+constexpr jit::dispatch_tuning calibrated{8192, 2047};
 namespace cpu = jit::mips64;
 namespace mem = jit::memory;
 constexpr let rwx =
@@ -156,7 +158,7 @@ fn differential() -> void {
         for (const let delta : {0u, 1u, 2u, 5u, 17u, 0x80000000u})
           for (const let budget :
                {0u, 1u, 2u, 3u, 4u, 5u, 6u, 9u, 10u, 31u, 64u, 100u}) {
-            let dispatch = jit::memory_dispatcher::create(*test.memory, cold);
+            let dispatch = jit::memory_dispatcher::create(*test.memory, cold, calibrated);
             require(dispatch.has_value(), "create differential dispatcher");
             let initial = test.state(
                 count, half, static_cast<std::uint32_t>(count + delta));
@@ -173,7 +175,7 @@ fn differential() -> void {
                     "exact budgets");
           }
     for (const let blocks : {0u, 1u, 2u, 3u, 4u, 5u, 63u, 64u}) {
-      let dispatch = jit::memory_dispatcher::create(*test.memory, cold);
+      let dispatch = jit::memory_dispatcher::create(*test.memory, cold, calibrated);
       require(dispatch.has_value(), "create block-limit dispatcher");
       let actual = test.state();
       let expected = actual;
@@ -191,7 +193,7 @@ fn differential() -> void {
 
 fn timer_prefix() -> void {
   fixture test;
-  let dispatch = jit::memory_dispatcher::create(*test.memory);
+  let dispatch = jit::memory_dispatcher::create(*test.memory, 0, calibrated);
   let compiler = jit::amd64::compiler::create();
   require(dispatch && compiler, "create precise timer execution");
   let actual = test.state();
@@ -217,7 +219,7 @@ fn alias_edits() -> void {
                                  0x1840fffcu, 0x25290001u};
   for (std::size_t changed = 0; changed < loop_words.size(); changed++) {
     fixture test{0x1ff8};
-    let dispatch = jit::memory_dispatcher::create(*test.memory);
+    let dispatch = jit::memory_dispatcher::create(*test.memory, 0, calibrated);
     require(dispatch.has_value(), "create cross-page alias dispatcher");
     let warm = test.state();
     const let primed = (*dispatch)->run_slice(warm, 10, 4);
@@ -244,7 +246,7 @@ fn speculative_backing() -> void {
   for (const bool prime : {false, true})
     for (const bool remove : {false, true}) {
       fixture test{0x1ff8};
-      let dispatch = jit::memory_dispatcher::create(*test.memory);
+      let dispatch = jit::memory_dispatcher::create(*test.memory, 0, calibrated);
       require(dispatch.has_value(), "create speculative backing dispatcher");
       if (prime) {
         let warm = test.state();
@@ -298,7 +300,7 @@ fn cpu_aliased_source() -> void {
   let memory = std::move(*created);
   require(memory->map_ram({0x1000}, {0}, rwx).has_value(),
           "map a Count loop whose backing aliases the CPU object");
-  let dispatch = jit::memory_dispatcher::create(*memory);
+  let dispatch = jit::memory_dispatcher::create(*memory, 0, calibrated);
   let compiler = jit::amd64::compiler::create();
   require(dispatch && compiler, "create CPU-source-alias execution paths");
   const let result = (*dispatch)->run_slice(actual, 10, 4);
@@ -356,7 +358,7 @@ fn speculative_translation_effects() -> void {
       require(memory->map_ram({0x1000}, {0}, rwx).has_value() &&
                   memory->may_speculate_translation(),
               "static mappings allow effect-free speculative lookup");
-      let dispatcher = jit::memory_dispatcher::create(*memory);
+      let dispatcher = jit::memory_dispatcher::create(*memory, 0, calibrated);
       require(dispatcher.has_value(), "create effect-gated Count dispatcher");
       if (primed) {
         memory->set_translation(
@@ -412,7 +414,7 @@ fn opaque_hot_loop() -> void {
     require(
         memory->store<std::uint32_t>({0x1ff0 + i * 4}, program[i]).has_value(),
         "install a loop that never reaches the translated next page");
-  let dispatch = jit::memory_dispatcher::create(*memory);
+  let dispatch = jit::memory_dispatcher::create(*memory, 0, calibrated);
   require(dispatch.has_value(), "create an opaque hot-loop dispatcher");
   const let result = (*dispatch)->run_slice(state, 4096 * 3, 4096);
   require(result && result->instructions == 4096 * 3 &&
@@ -446,7 +448,7 @@ fn retire_cached_speculative_trace() -> void {
     require(memory->write_physical({address}, encoded).has_value(),
             "install a trace with an untaken speculative backedge");
   }
-  let dispatch = jit::memory_dispatcher::create(*memory);
+  let dispatch = jit::memory_dispatcher::create(*memory, 0, calibrated);
   require(dispatch.has_value(), "create a speculative trace dispatcher");
   const let warm = (*dispatch)->run_slice(state, 100000, 4096);
   require(warm && warm->compiled >= 3 && state.pc.value == 0x1ff0 &&
@@ -468,7 +470,7 @@ fn fragmented_tail_budgets() -> void {
     for (const bool half : {false, true}) {
       fixture f;
       let state = f.state(0xfffffff8u, half, 1000);
-      let dispatch = jit::memory_dispatcher::create(*f.memory, cold);
+      let dispatch = jit::memory_dispatcher::create(*f.memory, cold, calibrated);
       require(dispatch.has_value(), "create a persistent small-budget cache");
       const let first = (*dispatch)->run_slice(state, 2, 64);
       require(first && first->instructions == 2 && first->blocks == 2 &&
