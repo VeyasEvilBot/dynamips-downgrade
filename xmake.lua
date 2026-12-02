@@ -151,9 +151,8 @@ target("dynamips-core")
     add_files("common/registry.cppm", { public = true })
     add_deps("rom2c")
     add_rules("dynamips.microcode")
-    add_headerfiles("include/(dynamips/*.h)")
     add_files("common/*.c"
-        .. "|dynamips_bridge_*.c|dynamips_main.c|hv_*.c"
+        .. "|dynamips_main.c|hv_*.c"
         .. "|ppc32_nojit_trans.c|ppc32_ppc32_trans.c|profiler.c|rom2c.c"
         .. "|base64.c|crc.c|hash.c|mempool.c|ptask.c|rbtree.c|timer.c|registry.c|rommon_var.c")
     after_install(function (target)
@@ -182,31 +181,12 @@ target("dynamips-core")
     end
 target_end()
 
-target("dynamips-bindings")
-    configure_dynamips_target()
-    set_kind("static")
-    add_deps("dynamips-core", { public = true })
-    add_headerfiles("include/(dynamips/*.h)")
-    add_installfiles("pkgconfig/dynamips-bindings.pc", { prefixdir = "lib/pkgconfig" })
-    add_files("modules/*.cppm|asmjit.cppm", { public = true })
-    add_files("bindings/*.cpp")
-    add_files("common/dynamips_bridge_*.c")
-target_end()
-
 target("dynamips-legacy-hypervisor")
     configure_dynamips_target()
     set_kind("static")
     set_default(false)
     add_deps("dynamips-core", { public = true })
     add_files("common/hv_*.c", "stable/hv_vm.c", "stable/hypervisor.c")
-target_end()
-
-target("dynamips-module-test")
-    set_default(false)
-    set_kind("binary")
-    add_deps("dynamips-bindings")
-    add_files("tests/module.cpp")
-    add_tests("lifecycle")
 target_end()
 
 target("console-transport")
@@ -270,6 +250,70 @@ target("native-runtime")
     add_includedirs("include")
     add_deps("boot-application", { public = true })
     add_files("src/runtime/*.cppm", { public = true })
+target_end()
+
+-- The embedding library, described by pkgconfig/dynamips-native.pc. The
+-- installed archive also contains the internal core archives and objects;
+-- build.merge_archive is avoided because it drops them from other targets'
+-- links.
+target("dynamips-native")
+    set_kind("static")
+    set_warnings("all", "error")
+    add_cxxflags("-Wextra", "-Wshadow", "-Wconversion", "-Wsign-conversion")
+    add_includedirs("include")
+    add_deps("native-runtime")
+    add_files("bindings/*.cpp")
+    add_headerfiles("include/dynamips/dynamips.h", { prefixdir = "dynamips" })
+    add_installfiles("pkgconfig/dynamips-native.pc", { prefixdir = "lib/pkgconfig" })
+    -- Static package archives ship beside the library; libelf stays a system
+    -- dependency.
+    after_install(function (target)
+        local libdir = path.join(target:installdir(), "lib")
+        local script = { "CREATE " .. path.join(libdir, path.filename(target:targetfile())) }
+        for _, object in ipairs(target:objectfiles()) do
+            table.insert(script, "ADDMOD " .. path.absolute(object))
+        end
+        for _, dep in ipairs(target:orderdeps()) do
+            if dep:kind() == "static" then
+                table.insert(script, "ADDLIB " .. path.absolute(dep:targetfile()))
+            elseif dep:kind() == "object" then
+                for _, object in ipairs(dep:objectfiles()) do
+                    table.insert(script, "ADDMOD " .. path.absolute(object))
+                end
+            end
+        end
+        table.insert(script, "SAVE")
+        table.insert(script, "END")
+        local mri = os.tmpfile() .. ".mri"
+        io.writefile(mri, table.concat(script, "\n") .. "\n")
+        os.execv("ar", { "-M" }, { stdin = mri })
+        os.rm(mri)
+        local copied = {}
+        local owners = table.join({ target }, target:orderdeps())
+        for _, owner in ipairs(owners) do
+            for _, pkg in ipairs(owner:orderpkgs()) do
+                if pkg:name() ~= "libelf" then
+                    for _, file in ipairs(pkg:get("libfiles") or {}) do
+                        if file:endswith(".a") and not copied[file] then
+                            copied[file] = true
+                            os.cp(file, path.join(target:installdir(), "lib"))
+                        end
+                    end
+                end
+            end
+        end
+    end)
+target_end()
+
+target("embedding-test")
+    set_default(false)
+    set_kind("binary")
+    set_languages("c11")
+    set_warnings("all", "error")
+    add_includedirs("include")
+    add_deps("dynamips-native")
+    add_files("tests/embedding.c")
+    add_tests("c-api")
 target_end()
 
 target("runtime-test")

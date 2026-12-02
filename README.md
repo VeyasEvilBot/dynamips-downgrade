@@ -22,11 +22,11 @@ Tethux chooses storage locations and connects workloads. Native machine objects
 still need explicit creation, reset, stop and teardown inside the emulator.
 The rewrite does not aim to reproduce the old TCP hypervisor's orchestration.
 
-Two implementations coexist. The new core in `src/` is a standalone bring-up
-path. The existing C/C++ core and root Go package remain the current Tethux
-integration; the Go bindings have **not** switched to the new JIT. Their public
-ownership contracts are documented in [`bindings/README.md`](bindings/README.md)
-and [`bindings/schema/`](bindings/schema/).
+The new core in `src/` backs the native executables and the embedding API: a
+small C ABI in `include/dynamips/dynamips.h` and the root Go package. The old
+VM/NIO/switch bindings are gone. The legacy C core remains only for the legacy
+`dynamips` executable until its device coverage is replaced. Releases up to
+v0.2.28 still publish the legacy bindings that current Tethux pins.
 
 This is an AI-assisted learning project. AI agents helped with the binding
 backfill, refactor and tests. I am using it to learn the emulator and improve my
@@ -64,7 +64,7 @@ distributed here.
 | IR | Compact 16-byte nodes, bounded storage, readable printing and optimization passes | More lowering and optimization work remains |
 | Memory | CPU-owned segments/privilege and TLB translation, physical regions, big-endian RAM/MMIO, coherent physical RAM writes | Wider CPU models and DMA devices remain |
 | Code dispatch | Native AMD64 blocks, writable guest code, byte-change checks and CACHE maintenance | More profiling and architectural validation needed |
-| Machine | ELF/ZIP loading, bundled ROM, NPE-400 geometry, bounded ROMMON variable updates, direct terminal and optional Unix console | One console client per run; persistence parity is not established |
+| Machine | ELF/ZIP loading, built-in ROM, NPE-400 geometry with 1–320 MiB RAM, bounded ROMMON variable updates, direct terminal, optional Unix console and an embedded worker-thread lifecycle with reattachable console | The standalone CLI accepts one console client per run; persistence parity is not established |
 | Devices | SCN2681 console/aux with IRQs, EEPROM, FPGA, DS1620/voltage inputs, Intel bootflash, GT64120 PCI routing and two empty CL-PD6729 sockets | PCMCIA cards, DMA, network cards and packet delivery remain |
 | Time | CP0 Count/Compare, wired-OR device IRQ routing and eligible interrupt delivery at block boundaries | Virtual instruction-based timing; deterministic event scheduling remains |
 
@@ -147,13 +147,13 @@ execution for diagnosis. Without a budget it runs until a stop or failure.
 Use `run:ios:dev` to run the current development configuration instead.
 `c7200-boot` and `run:c7200` remain diagnostic compatibility entry points;
 `jit-playground` is a development fixture. The legacy `dynamips` executable
-and the public Go bindings retain their existing behavior.
+retains its existing behavior.
 
 The production CLI uses CLI11 and a thin command frontend over the native
 runner. It opens the current terminal directly, without a socket or helper
 process. Ctrl-C goes to IOS and Ctrl-] exits while restoring the terminal.
-The Go/native embedding path remains separate from CLI parsing; no IPC service
-or new binding contract is introduced.
+The embedding API shares the same router composition but not CLI parsing; no
+IPC service is involved.
 
 For an optional Unix console, start the emulator in one terminal, then
 connect from another. Execution waits for the first console connection:
@@ -278,136 +278,70 @@ is drained. Ctrl-C or SIGTERM cancels pending I/O. The listener refuses existing
 paths and removes its own socket on shutdown. This playground session does not
 support reconnecting clients.
 
-## Legacy-core Go consumers
+## Embedding API
 
-Native binaries are distributed as Linux amd64 GitHub release assets, not in
-the Go module. Install a C/C++ compiler, pkg-config, and libelf, libpcap and
-libnsl development libraries. Download the matching native release:
+The C ABI and the Go package expose the same small surface. A machine handle
+owns one emulated router on a native worker thread; the core never calls back
+into the embedder. Create a C7200 from one configuration value, then start,
+pause, resume, stop, read its state and failure reason, and close it:
 
-```nu
-let version = "0.2.28"
-curl -fLO $"https://github.com/tethux/dynamips-downgrade/releases/download/v($version)/dynamips-downgrade_($version)_linux_amd64.tar.gz"
-curl -fLO $"https://github.com/tethux/dynamips-downgrade/releases/download/v($version)/checksums.txt"
-sha256sum --ignore-missing -c checksums.txt
-let prefix = ($nu.home-path | path join ".local" "dynamips" $version)
-mkdir $prefix
-tar -xzf $"dynamips-downgrade_($version)_linux_amd64.tar.gz" -C $prefix
-$env.PKG_CONFIG_PATH = ($prefix | path join "lib" "pkgconfig")
-go get github.com/tethux/dynamips-downgrade@v0.2.28
+```go
+machine, err := dynamips.NewC7200(dynamips.C7200{
+	Image:         "/path/to/c7200-ios.zip",
+	ConsoleSocket: "/run/router1/console.sock",
+	RAMMegabytes:  256,
+})
+if err != nil {
+	return err
+}
+defer machine.Close()
+if err := machine.Start(); err != nil {
+	return err
+}
 ```
 
-Keep `PKG_CONFIG_PATH` set when building with `CGO_ENABLED=1`. Go downloads
-source only; it does not install native dependencies. Consumers do not need
-Xmake or a sibling checkout. The native static archives link against the
-system C++ runtime, libelf, libpcap and libnsl, so the final executable may
-still use shared system libraries. Match the Go and native release versions;
-the host needs glibc and a C++ runtime compatible with the Ubuntu 24.04 release
-build. After switching native installations, use `go build -a` or
-`go test -a -count=1`: Go may otherwise reuse cached cgo output.
+Zero values select defaults: the built-in ROM, 256 MiB RAM and configuration
+register 0x2102. The console is a raw byte stream on a Unix socket; clients may
+attach and detach at any time and output is discarded while none is attached.
+`Start` cold-boots a stopped, halted or failed machine. Guest and console
+failures move the machine to `Failed` with a reason instead of being hidden.
+Errors are `errs.Operation` values categorized by `errs.ErrSetup`,
+`ErrInvalidState`, `ErrInvalidArgument`, `ErrOutOfMemory`, `ErrSystem` and
+`ErrClosed`. C callers use `dyn_c7200_create`, `dyn_machine_*` and
+`dyn_machine_destroy`; see the header for the contract.
 
-The [standalone consumer example](examples/consumer/) fetches the published
-module without a local replacement. Other native platforms require a source
-build with Xmake.
+The API grows only with implemented hardware. Port adapters, NIOs, NVRAM and
+bootflash persistence, startup-config injection and a TCP console are not yet
+part of it; creating a machine with them is not possible rather than silently
+ignored.
 
-`mise run package:native` stages release libraries, headers and pkg-config
-metadata in `build/release`. `mise run release:check` validates GoReleaser;
-`mise run release:snapshot` builds and tests the native package without
-publishing. Pushing a new `v*` tag publishes the archive and checksums through
-GoReleaser, following the same release workflow as Shitnet. Generated native
-binaries and release output are ignored by Git.
+`mise run build:native` installs `libdynamips-native.a`, its static AsmJit,
+minizip and zlib archives, the header and `pkgconfig/dynamips-native.pc` into
+`build/install`. Go and C consumers link through that pkg-config package;
+libelf and the C++ runtime stay system libraries:
 
-## Native install
-
-The file `pkgconfig/dynamips-bindings.pc` tells `pkg-config` where the installed
-headers and archives are and which libraries a final link needs. Xmake installs
-it alongside both static archives:
-
-```nu
-mise exec -- xmake f -m release -y
-mise exec -- xmake build -y dynamips-bindings
-mise exec -- xmake install -o /path/to/prefix dynamips-bindings dynamips-core
-with-env {PKG_CONFIG_PATH: /path/to/prefix/lib/pkgconfig} { pkg-config --cflags --libs dynamips-bindings }
+```sh
+mise run build:native
+export PKG_CONFIG_PATH="$PWD/build/install/lib/pkgconfig"
+go test -a -count=1 ./...
 ```
 
-Set `PKG_CONFIG_PATH` to that directory for native consumers using the
-installed archives. Go consumers use the same pkg-config package. Validate real IOS/JIT execution
-when changing compiler or wrapper settings: a Nix Clang 21 source build exposed
-an existing amd64 JIT register-preservation issue despite passing compilation
-and provider unit tests. The published v0.2.28 asset passed the full Tethux IOS
-lifecycle, persistence and networking suite in Nix.
+`mise run test:native` runs the C consumer test and the native lifecycle test.
+`DYNAMIPS_IOS_IMAGE=/path/to/c7200-ios.zip mise run test:ios` also boots real
+IOS through both the native runtime and the Go package: it reattaches console
+clients, runs `show version`, pauses, resumes, stops and restarts, and checks
+socket cleanup. Use `go build -a` or `go test -a -count=1` after replacing the
+native archives; Go may otherwise reuse cached cgo output.
 
-## Go API
-
-The Go package initializes Dynamips without CLI options or a TCP hypervisor.
-It exposes VM lifecycle and configuration, cards, NIO, and C7200 settings.
-The embedded runtime is process wide. Delete native objects when finished;
-`Close` only releases a handle reference. Release all handles before closing
-the runtime.
-
-`VMConfig.StateDirectory` selects an existing absolute directory for that VM's
-NVRAM, flash, ROMMON variables, and other generated files. Lease a separate
-directory to each active VM. VM deletion retains saved state and removes its
-lock; the caller owns the directory lifetime. Empty uses the legacy filenames
-in the process working directory. IOS image paths remain separate.
-
-See the [C7200 example](examples/basic/main.go) for a complete VM lifecycle,
-including shutdown and error cleanup.
-
-API reference: [dynamips](https://pkg.go.dev/github.com/tethux/dynamips-downgrade) ·
-[errs](https://pkg.go.dev/github.com/tethux/dynamips-downgrade/errs) ·
-[example command](https://pkg.go.dev/github.com/tethux/dynamips-downgrade/examples/basic).
-Read the current API locally with:
-
-```nu
-mise exec -- go doc github.com/tethux/dynamips-downgrade
-mise exec -- go doc github.com/tethux/dynamips-downgrade/errs
-```
-
-The [C7200 example](examples/basic/README.md) takes a local IOS image or zip
-archive and opens its console:
+`mise run package:native` stages the same files in `build/release` for
+GoReleaser; pushing a `v*` tag publishes them. The
+[standalone consumer example](examples/consumer/) still pins the published
+v0.2.28 legacy bindings. The [C7200 example](examples/basic/README.md) boots
+an image and attaches the terminal to its console:
 
 ```nu
 with-env {DYNAMIPS_IOS_IMAGE: /path/to/c7200-ios.zip} { mise run run:example }
 ```
-
-The same terminal opens the IOS console. Press Enter after IOS boots, type
-commands there, then press Ctrl+] and enter `quit` when finished.
-
-## Legacy-core IOS integration and performance
-
-[`ios_boot_test.go`](internal/binding/ios_boot_test.go) boots a C7200 image
-through both the embedded Go API and the old TCP hypervisor. It verifies IOS
-commands, interface output, a hostname change and the resulting running config.
-Cisco images are not distributed here:
-
-```nu
-with-env {DYNAMIPS_IOS_ARCHIVE: /path/to/c7200-ios.zip, DYNAMIPS_IOS_RAM_MB: "256"} { mise run test:ios }
-```
-
-The task tests freshly built amd64 native libraries through pkg-config, with
-Go's build cache bypassed. It runs three sequential paired trials, alternating
-API order. Set `DYNAMIPS_IOS_TRIALS=1..5` to change the count and
-`DYNAMIPS_IOS_DETAILS=1` for ranges and all measurements. Each embedded VM has
-fresh state and is stopped and deleted between trials.
-
-The compact report shows median startup, IOS-ready and CLI times, CPU usage,
-process RSS and Go memory. Go measurements include heap objects, runtime backing,
-allocations and GC pauses; the detailed report also includes stacks, reserved
-memory, allocation counts and goroutines. Go includes the test/console client.
-Runtime backing (`Sys - HeapReleased`) is an estimate, not measured RSS. Total
-RSS includes native emulator allocations and mappings. It cannot be split into
-native and Go resident memory by subtracting Go runtime statistics.
-
-Three pairs using the local 12.4(24)T5 archive passed on 2026-10-21. Median Go
-heap objects were 2.38 MiB after CLI checks, runtime backing was 10.78 MiB and
-total embedded RSS was 236.68 MiB. These are local observations: repeated
-embedded runs share allocator caches, RSS peaks are sampled every 100 ms, and
-legacy startup includes process launch. Both APIs use the same native core.
-
-Real UDP Ethernet/IOS ARP and ICMP traffic, console reconnects and active
-shutdown were also verified during the Asio migrations. Focused native tests
-passed ASan/UBSan and relevant TSan checks. Full emulator UBSan remains limited
-by existing JIT operations; a boot alone does not prove networking or teardown.
 
 ## Next rewrite steps
 
@@ -418,8 +352,9 @@ by existing JIT operations; a boot alone does not prove networking or teardown.
    focused semantic tests and real-image checks.
 3. Add card and network-device behavior on the existing MMIO/service contracts,
    then verify actual packet delivery, shutdown and persistence.
-4. Integrate the new core into Tethux through a small explicit lifecycle API
-   once those contracts work. Keep topology and provider orchestration in Tethux.
+4. Grow the embedding API with port adapters, NIOs, persistence and a TCP
+   console as they are implemented, then move Tethux to it. Keep topology and
+   provider orchestration in Tethux.
 5. Retire legacy implementations only after their required consumers use the
    replacement. Reuse useful C++ helpers; do not port utilities just to reduce
    the number of C files.
@@ -429,7 +364,7 @@ by existing JIT operations; a boot alone does not prove networking or teardown.
 `mise run lint:architecture` checks `.repolint-architecture.toml` using the sibling
 `../repolint` checkout. Set `REPOLINT_SOURCE` for another checkout or `REPOLINT_BIN`
 for a built checker containing the new rules. `mise run check` combines these
-contracts with the existing Go policy, lint, and binding test tasks. Required
+contracts with the Go policy, lint and embedding test tasks. Required
 rules cannot be disabled through the configuration.
 
 The published Go tool still reads `.repolint.toml`. The architecture checker
@@ -440,7 +375,8 @@ needs a repolint release before its rules can join the published-tool CI gate.
 The Native rewrite workflow runs debug and release test jobs, ASan/UBSan, and
 module-aware clangd checks. It builds the new CPU/interpreter, MMU/exceptions,
 physical memory, devices, host helpers, machine, CLI and terminal consumers.
-The Go policies workflow remains separate and continues validating legacy bindings.
+The Go policies workflow lints and tests the Go embedding API against the
+native library.
 Failures retain native logs and test diagnostics; superseded runs are cancelled.
 
 The same runner can be used locally, sequentially:

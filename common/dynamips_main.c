@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#include <dynamips/dynamips.h>
+#include "dynamips_runtime.h"
 
 #include "cpu.h"
 #include "dynamips.h"

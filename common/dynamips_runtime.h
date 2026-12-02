@@ -1,8 +1,10 @@
-#ifndef DYNAMIPS_PUBLIC_RESULT_H
-#define DYNAMIPS_PUBLIC_RESULT_H
+#ifndef DYNAMIPS_LEGACY_RUNTIME_H
+#define DYNAMIPS_LEGACY_RUNTIME_H
 
-#include <stdint.h>
+/* Process-global runtime of the legacy C core and its executable. */
+
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,14 +26,12 @@ typedef enum dyn_result {
   DYN_ERR_INVALID_STATE = -12,
 } dyn_result;
 
-typedef struct dyn_bytes {
-  uint8_t *data;
-  size_t size;
-} dyn_bytes;
-
-void dyn_bytes_release(dyn_bytes *bytes);
-
 const char *dyn_result_message(dyn_result result);
+
+dyn_result dyn_runtime_init(int argc, char *argv[]);
+dyn_result dyn_runtime_init_embedded(void);
+void dyn_runtime_shutdown(void);
+int dyn_runtime_is_initialized(void);
 
 #ifdef __cplusplus
 }

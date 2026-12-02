@@ -5,42 +5,34 @@ import "errors"
 var (
 	// ErrInvalidArgument reports an invalid value at the native boundary.
 	ErrInvalidArgument = errors.New("invalid argument")
-	// ErrNotInitialized reports use before runtime initialization.
-	ErrNotInitialized = errors.New("runtime not initialized")
-	// ErrAlreadyInitialized reports a second process-global runtime.
-	ErrAlreadyInitialized = errors.New("runtime already initialized")
+	// ErrInvalidState reports an operation unavailable in the machine's current state.
+	ErrInvalidState = errors.New("invalid state")
+	// ErrSetup reports an image, ROM, memory layout or console endpoint that
+	// could not be set up.
+	ErrSetup = errors.New("setup failed")
 	// ErrOutOfMemory reports a native allocation failure.
 	ErrOutOfMemory = errors.New("out of memory")
-	// ErrCreateFailed reports failure to create a native object.
-	ErrCreateFailed = errors.New("create failed")
-	// ErrStartFailed reports failure to start a VM.
-	ErrStartFailed = errors.New("start failed")
-	// ErrStopFailed reports failure to stop a VM.
-	ErrStopFailed = errors.New("stop failed")
-	// ErrBindingFailed reports failure to bind one object to another.
-	ErrBindingFailed = errors.New("binding failed")
-	// ErrUnsupported reports an operation unavailable on the VM platform.
-	ErrUnsupported = errors.New("unsupported")
-	// ErrIO reports failure to read or write native data.
+	// ErrSystem reports a host failure such as thread creation.
+	ErrSystem = errors.New("system error")
+	// ErrIO reports a failed console read or write.
 	ErrIO = errors.New("I/O error")
-	// ErrInvalidState reports an operation unavailable in the object's current state.
-	ErrInvalidState = errors.New("invalid state")
-	// ErrInUse reports a runtime with live VM or NIO references.
-	ErrInUse = errors.New("runtime still has open objects")
-	// ErrInternal reports an unexpected native failure.
-	ErrInternal = errors.New("internal error")
-	// ErrClosed reports use of a closed runtime or handle.
+	// ErrClosed reports use of a closed handle.
 	ErrClosed = errors.New("closed")
 )
 
-// Operation adds operation context while preserving category and cause.
+// Reason is the native explanation attached as an Operation cause.
+type Reason string
+
+func (r Reason) Error() string { return string(r) }
+
+// Operation is a categorized failure of one embedding call. Kind is one of
+// the package errors; Cause carries the native reason when there is one.
 type Operation struct {
 	Op    string
 	Kind  error
 	Cause error
 }
 
-// Error returns a stable human-readable diagnostic.
 func (e *Operation) Error() string {
 	message := "dynamips: " + e.Op + ": " + e.Kind.Error()
 	if e.Cause != nil {
@@ -49,7 +41,7 @@ func (e *Operation) Error() string {
 	return message
 }
 
-// Unwrap exposes both the category and underlying cause to errors.Is and errors.As.
+// Unwrap exposes both the category and the cause to errors.Is and errors.As.
 func (e *Operation) Unwrap() []error {
 	if e.Cause == nil {
 		return []error{e.Kind}

@@ -97,16 +97,16 @@ description = "benchmark release RAM access against the real legacy MTS callback
 run = "xmake f -m release --system_packages=y -y && xmake build -j 14 -y memory-bench && xmake run memory-bench"
 
 [tasks."build:native"]
-description = "build and install the native embedding libraries"
-run = "xmake f -m debug --system_packages=y -y && xmake build -j \"${DYNAMIPS_BUILD_JOBS:-14}\" -y dynamips-bindings && xmake install -o \"$PWD/build/install\" dynamips-bindings dynamips-core"
+description = "build and install the native embedding library"
+run = "xmake f -m debug --system_packages=y -y && xmake build -j \"${DYNAMIPS_BUILD_JOBS:-14}\" -y dynamips-native && xmake install -o \"$PWD/build/install\" dynamips-native"
 
 [tasks."package:native"]
 description = "stage the Linux amd64 native release"
 run = """
 test "$(uname -s):$(uname -m)" = Linux:x86_64 || { echo 'Native releases support Linux amd64 only' >&2; exit 2; }
-xmake f -m release --dynamips_arch=amd64 --system_packages=y --enable_gen_eth=y -y
-xmake build -j "${DYNAMIPS_BUILD_JOBS:-14}" -y dynamips-bindings
-xmake install -o "$PWD/build/release" dynamips-bindings dynamips-core
+xmake f -m release --system_packages=y -y
+xmake build -j "${DYNAMIPS_BUILD_JOBS:-14}" -y dynamips-native
+xmake install -o "$PWD/build/release" dynamips-native
 """
 
 [tasks."release:check"]
@@ -122,24 +122,23 @@ description = "publish the current version tag"
 run = "goreleaser release --clean"
 
 [tasks."test:go"]
-description = "test the Go bindings"
+description = "test the Go embedding API"
 depends = ["build:native"]
 run = 'PKG_CONFIG_PATH="$PWD/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" go test -a -count=1 ./...'
 
 [tasks."test:ios"]
-description = "boot a local C7200 IOS archive through embedded and legacy APIs"
+description = "boot a local C7200 IOS image through the native and Go embedding APIs"
+depends = ["build:native"]
 run = """
-test -n "${DYNAMIPS_IOS_ARCHIVE:-}" || { echo 'set DYNAMIPS_IOS_ARCHIVE to a local C7200 zip archive' >&2; exit 2; }
-xmake f -m debug --dynamips_arch=amd64 -y
-xmake -j "${DYNAMIPS_BUILD_JOBS:-14}" -y
-xmake install -o "$PWD/build/install" dynamips-bindings dynamips-core
+test -n "${DYNAMIPS_IOS_IMAGE:-}" || { echo 'set DYNAMIPS_IOS_IMAGE to a local C7200 IOS image or zip archive' >&2; exit 2; }
+xmake build -y runtime-test && xmake run runtime-test
 export PKG_CONFIG_PATH="$PWD/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # Go's cache does not track changes to external native archives.
-go test -a ./internal/binding -run '^TestC7200IOSBootParity$' -count=1 -v -timeout=8m
+go test -a . -run '^TestIOSConsole$' -count=1 -v -timeout=15m
 """
 
 [tasks."lint:go"]
-description = "lint the Go bindings"
+description = "lint the Go embedding API"
 depends = ["build:native"]
 run = """
 go tool repolint .
@@ -149,12 +148,12 @@ PKG_CONFIG_PATH="$PWD/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG
 [tasks."lint:cppcheck"]
 description = "check the C and C++ embedding boundary"
 run = """
-cppcheck --enable=warning,performance,portability --std=c++23 --language=c++ --error-exitcode=1 --quiet -I include -I common -I stable bindings/*.cpp
-cppcheck --enable=warning,performance,portability --std=c23 --language=c --error-exitcode=1 --quiet -I include -I common -I stable common/dynamips_bridge_*.c
+cppcheck --enable=warning,performance,portability --std=c++23 --language=c++ --error-exitcode=1 --quiet -I include bindings/*.cpp
+cppcheck --enable=warning,performance,portability --std=c11 --language=c --error-exitcode=1 --quiet -I include tests/embedding.c
 """
 
 [tasks."lint:cpp"]
-description = "lint the C++ bindings after generating compile commands"
+description = "lint the C ABI implementation after generating compile commands"
 depends = ["compiledb", "lint:cppcheck"]
 # Identifier macros cannot parenthesize their names; paired string_view API args are intentional.
 run = "clang-tidy -p . -checks='clang-analyzer-*,bugprone-*,-bugprone-macro-parentheses,-bugprone-easily-swappable-parameters' -warnings-as-errors='clang-analyzer-*,bugprone-*' bindings/*.cpp --quiet"
@@ -177,7 +176,7 @@ depends = ["compiledb"]
 # MissingIncludes does not recognize native module imports; keep unused-header checks.
 run = """
 clang-tidy -p . -checks='-*,clang-analyzer-core.*,clang-analyzer-cplusplus.*,clang-analyzer-deadcode.*,clang-analyzer-unix.*,bugprone-use-after-move,bugprone-unused-return-value,misc-include-cleaner' -config='{CheckOptions: {misc-include-cleaner.MissingIncludes: false}}' -warnings-as-errors='*' --quiet \
-  src/jit/*.cppm src/devices/*.cppm src/machine/*.cppm src/boot/*.cppm src/cli/*.cppm src/host/console.cppm src/main.cpp src/boot_main.cpp src/jit_main.cpp tests/console.cpp tests/console_guest.cpp tests/terminal_console.cpp tests/machine.cpp tests/rommon.cpp tests/bootflash.cpp tests/interrupts.cpp tests/pcmcia.cpp tests/temperature.cpp tests/jit.cpp tests/interpreter.cpp tests/mmu.cpp tests/cpu_faults.cpp tests/physical.cpp tests/exceptions.cpp tests/memory.cpp tests/memory_ownership.cpp tests/region_backend.cpp tests/region_dispatch.cpp tests/native_count.cpp tests/count_batch.cpp tests/count_dispatch.cpp tests/devices.cpp
+  src/jit/*.cppm src/devices/*.cppm src/machine/*.cppm src/runtime/*.cppm src/boot/*.cppm src/cli/*.cppm src/host/console.cppm src/main.cpp src/boot_main.cpp src/jit_main.cpp tests/console.cpp tests/console_guest.cpp tests/terminal_console.cpp tests/machine.cpp tests/rommon.cpp tests/bootflash.cpp tests/interrupts.cpp tests/pcmcia.cpp tests/temperature.cpp tests/jit.cpp tests/interpreter.cpp tests/mmu.cpp tests/cpu_faults.cpp tests/physical.cpp tests/exceptions.cpp tests/memory.cpp tests/memory_ownership.cpp tests/region_backend.cpp tests/region_dispatch.cpp tests/native_count.cpp tests/count_batch.cpp tests/count_dispatch.cpp tests/devices.cpp tests/runtime.cpp bindings/machine.cpp
 """
 
 [tasks."lint:clangd"]
@@ -185,16 +184,16 @@ description = "check clangd parsing for native modules and CLI consumers"
 depends = ["compiledb"]
 run = '''
 set -eu
-for source in modules/asmjit.cppm src/host/*.cppm src/jit/*.cppm src/devices/*.cppm src/machine/*.cppm src/boot/*.cppm src/cli/*.cppm src/main.cpp src/boot_main.cpp src/jit_main.cpp tests/console.cpp tests/console_guest.cpp tests/terminal_console.cpp tests/machine.cpp tests/rommon.cpp tests/bootflash.cpp tests/interrupts.cpp tests/pcmcia.cpp tests/temperature.cpp tests/jit.cpp tests/interpreter.cpp tests/mmu.cpp tests/cpu_faults.cpp tests/physical.cpp tests/exceptions.cpp tests/memory.cpp tests/memory_ownership.cpp tests/region_backend.cpp tests/region_dispatch.cpp tests/native_count.cpp tests/count_batch.cpp tests/count_dispatch.cpp tests/devices.cpp tests/host.cpp tests/host_compat.c common/host_memory_compat.cpp; do
+for source in modules/asmjit.cppm src/host/*.cppm src/jit/*.cppm src/devices/*.cppm src/machine/*.cppm src/runtime/*.cppm src/boot/*.cppm src/cli/*.cppm src/main.cpp src/boot_main.cpp src/jit_main.cpp tests/console.cpp tests/console_guest.cpp tests/terminal_console.cpp tests/machine.cpp tests/rommon.cpp tests/bootflash.cpp tests/interrupts.cpp tests/pcmcia.cpp tests/temperature.cpp tests/jit.cpp tests/interpreter.cpp tests/mmu.cpp tests/cpu_faults.cpp tests/physical.cpp tests/exceptions.cpp tests/memory.cpp tests/memory_ownership.cpp tests/region_backend.cpp tests/region_dispatch.cpp tests/native_count.cpp tests/count_batch.cpp tests/count_dispatch.cpp tests/devices.cpp tests/runtime.cpp bindings/machine.cpp tests/host.cpp tests/host_compat.c common/host_memory_compat.cpp; do
   echo "Checking clangd: $source"
   clangd --check="$source" --tweaks= --log=error
 done
 '''
 
 [tasks."test:native"]
-description = "test the C++ module"
+description = "test the native embedding API from C and C++"
 depends = ["build:native"]
-run = "xmake test --output-on-failure 'dynamips-module-test/*'"
+run = "xmake test --output-on-failure 'embedding-test/*' 'runtime-test/*'"
 
 [tasks."run:example"]
 description = "boot a C7200 image and open its IOS console"
@@ -209,7 +208,7 @@ description = "generate clangd compile commands for C and C++ sources"
 depends = ["build:native"]
 run = '''
 set -eu
-xmake build -y dynamips-downgrade terminal-console-test jit-playground jit-test interpreter-test mmu-test cpu-fault-test physical-test exceptions-test memory-test ownership-test bounded-backend-test bounded-dispatch-test native-count-test count-batch-test count-dispatch-test device-test host-test console-test rommon-test bootflash-test interrupt-test pcmcia-test temperature-test machine-test c7200-boot memory-bench dynamips-module-test
+xmake build -y dynamips-downgrade terminal-console-test jit-playground jit-test interpreter-test mmu-test cpu-fault-test physical-test exceptions-test memory-test ownership-test bounded-backend-test bounded-dispatch-test native-count-test count-batch-test count-dispatch-test device-test host-test console-test rommon-test bootflash-test interrupt-test pcmcia-test temperature-test machine-test c7200-boot memory-bench embedding-test runtime-test
 compiledb_stage=$(mktemp -d "$PWD/build/compiledb.XXXXXX")
 trap 'rm -rf "$compiledb_stage"' EXIT
 xmake project -k compile_commands --lsp=clangd "$compiledb_stage"
@@ -237,14 +236,14 @@ description = "Check repository contracts with repolint"
 run = '''
 root="$PWD"
 if [ -n "${REPOLINT_BIN:-}" ]; then
-  "$REPOLINT_BIN" --require-rules=package-boundaries,native-call-lock,native-allocation,native-length,no-discarded-cleanup-error,subprocess-context,suppression-policy,schema-drift --config "$root/.repolint-architecture.toml" "$root"
+  "$REPOLINT_BIN" --require-rules=package-boundaries,native-call-lock,native-allocation,native-length,no-discarded-cleanup-error,subprocess-context,suppression-policy --config "$root/.repolint-architecture.toml" "$root"
 else
   source="${REPOLINT_SOURCE:-../repolint}"
   if [ ! -f "$source/go.mod" ]; then
     echo "repolint checkout missing: $source; set REPOLINT_SOURCE or REPOLINT_BIN" >&2
     exit 2
   fi
-  go -C "$source" run ./cmd/repolint --require-rules=package-boundaries,native-call-lock,native-allocation,native-length,no-discarded-cleanup-error,subprocess-context,suppression-policy,schema-drift --config "$root/.repolint-architecture.toml" "$root"
+  go -C "$source" run ./cmd/repolint --require-rules=package-boundaries,native-call-lock,native-allocation,native-length,no-discarded-cleanup-error,subprocess-context,suppression-policy --config "$root/.repolint-architecture.toml" "$root"
 fi
 '''
 

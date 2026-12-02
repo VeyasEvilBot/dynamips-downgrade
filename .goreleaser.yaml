@@ -19,10 +19,10 @@ archives:
       - src: build/release/lib/*.a
         dst: lib
         strip_parent: true
-      - src: include/dynamips/*.h
+      - src: include/dynamips/dynamips.h
         dst: include/dynamips
         strip_parent: true
-      - src: build/release/lib/pkgconfig/dynamips-bindings.pc
+      - src: build/release/lib/pkgconfig/dynamips-native.pc
         dst: lib/pkgconfig
         strip_parent: true
 

@@ -19,7 +19,7 @@
 #include <fcntl.h>
 #include <getopt.h>
 
-#include <dynamips/dynamips.h>
+#include "dynamips_runtime.h"
 
 #include "dynamips.h"
 #include "vm.h"

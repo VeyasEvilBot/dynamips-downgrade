@@ -1,327 +1,226 @@
-// Package dynamips provides typed Go bindings for the embedded Dynamips
-// runtime. The runtime is process wide and can be initialized once. Calls are
-// serialized around legacy global state. Close every VM, NIO, and switch
-// handle before closing the runtime.
+// Package dynamips embeds the native Dynamips emulator core.
 //
-// The Go package requires the installed dynamips-bindings native package.
-// `mise run build:native` installs a local copy for development. See the
-// [C7200 boot example] for a runnable router.
-//
-// [C7200 boot example]: https://github.com/tethux/dynamips-downgrade/tree/master/examples/basic
+// A Machine owns one emulated router running on a native worker thread. The
+// native core never calls back into Go. Building requires the
+// dynamips-native pkg-config package.
 package dynamips
 
-import binding "github.com/tethux/dynamips-downgrade/internal/binding"
+/*
+#cgo pkg-config: dynamips-native
+#include <stdlib.h>
+#include <dynamips/dynamips.h>
+*/
+import "C"
 
-// Runtime owns the process-global Dynamips runtime.
-type Runtime struct{ handle *binding.Runtime }
+import (
+	"sync"
+	"unsafe"
 
-// VM owns one reference to a Dynamips VM.
-type VM struct{ handle *binding.VM }
-
-// VMConfig describes a VM before it is created.
-type VMConfig struct {
-	Name       string
-	InstanceID int32
-	Platform   string
-	// StateDirectory is an existing absolute directory exclusively owned by this VM.
-	// Empty preserves legacy filenames in the process working directory.
-	StateDirectory string
-}
-
-// VMStatus is the VM's current execution state.
-type VMStatus uint32
-
-// ConfigData contains native startup and private configuration bytes.
-type ConfigData struct {
-	Startup []byte
-	Private []byte
-}
-
-// NIO owns one reference to a Dynamips network I/O object.
-type NIO struct{ handle *binding.NIO }
-
-// UDPConfig describes a UDP network I/O endpoint.
-type UDPConfig struct {
-	Name       string
-	LocalPort  uint16
-	RemoteHost string
-	RemotePort uint16
-}
-
-// UDPAutoConfig describes a UDP NIO with a locally chosen port.
-type UDPAutoConfig struct {
-	Name      string
-	LocalAddr string
-	PortStart uint16
-	PortEnd   uint16
-}
-
-// TAPConfig describes a host TAP network I/O endpoint.
-type TAPConfig struct {
-	Name   string
-	Device string
-}
-
-// NIOStats contains traffic counters for one NIO.
-type NIOStats struct {
-	PacketsIn  uint64
-	PacketsOut uint64
-	BytesIn    uint64
-	BytesOut   uint64
-}
-
-// FilterDirection selects the NIO traffic direction for a filter.
-type FilterDirection int32
-
-// EthernetSwitch owns one reference to a Dynamips Ethernet switch.
-type EthernetSwitch struct{ handle *binding.EthernetSwitch }
-
-const (
-	VMHalted    VMStatus        = VMStatus(binding.VMHalted)
-	VMShutdown  VMStatus        = VMStatus(binding.VMShutdown)
-	VMRunning   VMStatus        = VMStatus(binding.VMRunning)
-	VMSuspended VMStatus        = VMStatus(binding.VMSuspended)
-	FilterRX    FilterDirection = FilterDirection(binding.FilterRX)
-	FilterTX    FilterDirection = FilterDirection(binding.FilterTX)
-	FilterBoth  FilterDirection = FilterDirection(binding.FilterBoth)
+	"github.com/tethux/dynamips-downgrade/errs"
 )
 
-// New initializes the process-global Dynamips runtime for embedding.
-func New() (*Runtime, error) {
-	handle, err := binding.New()
-	if err != nil {
-		return nil, err
+const errorSize = 1024
+
+// C7200 configures a Cisco 7200 with an NPE-400. Zero values select defaults.
+type C7200 struct {
+	// Image is an IOS ELF image or ZIP archive. Empty runs only the ROM.
+	Image string
+	// ROM is a ROM microcode ELF. Empty selects the ROM built into the library.
+	ROM string
+	// ConsoleSocket is a Unix socket path for the console. Clients may attach
+	// and detach at any time; output is discarded while none is attached.
+	ConsoleSocket string
+	// RAMMegabytes is 1 to 320; 0 selects 256.
+	RAMMegabytes uint32
+	// ConfigRegister defaults to 0x2102.
+	ConfigRegister uint16
+}
+
+// State is the lifecycle state of a Machine.
+type State int
+
+const (
+	// Stopped machines have not started or were stopped.
+	Stopped State = iota
+	// Running machines execute the guest.
+	Running
+	// Paused machines keep guest state without executing.
+	Paused
+	// Halted machines finished on their own.
+	Halted
+	// Failed machines stopped on a guest or console failure; see Failure.
+	Failed
+)
+
+func (s State) String() string {
+	switch s {
+	case Stopped:
+		return "stopped"
+	case Running:
+		return "running"
+	case Paused:
+		return "paused"
+	case Halted:
+		return "halted"
+	case Failed:
+		return "failed"
 	}
-	return &Runtime{handle: handle}, nil
+	return "unknown"
 }
 
-func (r *Runtime) native() *binding.Runtime {
-	if r == nil {
-		return nil
+// Machine is one emulated router. Its methods are safe for concurrent use.
+type Machine struct {
+	mu     sync.Mutex
+	handle *C.dyn_machine
+}
+
+// NewC7200 creates a stopped C7200, loading its firmware and opening its
+// console socket.
+func NewC7200(config C7200) (*Machine, error) {
+	image := C.CString(config.Image)
+	defer C.free(unsafe.Pointer(image))
+	rom := C.CString(config.ROM)
+	defer C.free(unsafe.Pointer(rom))
+	socket := C.CString(config.ConsoleSocket)
+	defer C.free(unsafe.Pointer(socket))
+	var native C.dyn_c7200_config
+	if config.Image != "" {
+		native.image = image
 	}
-	return r.handle
-}
-
-func (vm *VM) native() *binding.VM {
-	if vm == nil {
-		return nil
+	if config.ROM != "" {
+		native.rom = rom
 	}
-	return vm.handle
-}
-
-func (nio *NIO) native() *binding.NIO {
-	if nio == nil {
-		return nil
+	if config.ConsoleSocket != "" {
+		native.console_socket = socket
 	}
-	return nio.handle
-}
-
-func (sw *EthernetSwitch) native() *binding.EthernetSwitch {
-	if sw == nil {
-		return nil
+	native.ram_megabytes = C.uint32_t(config.RAMMegabytes)
+	native.configuration_register = C.uint16_t(config.ConfigRegister)
+	reason := (*C.char)(C.calloc(errorSize, 1))
+	if reason == nil {
+		return nil, &errs.Operation{Op: "create C7200", Kind: errs.ErrOutOfMemory}
 	}
-	return sw.handle
-}
-
-// Close shuts down the runtime when all owned handles are closed.
-func (r *Runtime) Close() error {
-	return r.native().Close()
-}
-
-// CreateVM creates a VM and returns an owned reference to it.
-func (r *Runtime) CreateVM(config VMConfig) (*VM, error) {
-	handle, err := r.native().CreateVM(binding.VMConfig(config))
-	if err != nil {
-		return nil, err
+	defer C.free(unsafe.Pointer(reason))
+	var handle *C.dyn_machine
+	status := C.dyn_c7200_create(&native, &handle, reason, errorSize)
+	if status != C.DYN_OK {
+		return nil, operationError("create C7200", status, C.GoString(reason))
 	}
-	return &VM{handle: handle}, nil
+	return &Machine{handle: handle}, nil
 }
 
-// Start starts the VM.
-func (vm *VM) Start() error {
-	return vm.native().Start()
-}
-
-// Stop stops the VM.
-func (vm *VM) Stop() error {
-	return vm.native().Stop()
-}
-
-// Delete removes the native VM and consumes this handle on success.
-func (vm *VM) Delete() error {
-	return vm.native().Delete()
-}
-
-// Suspend pauses a running VM.
-func (vm *VM) Suspend() error {
-	return vm.native().Suspend()
-}
-
-// Resume resumes a suspended VM.
-func (vm *VM) Resume() error {
-	return vm.native().Resume()
-}
-
-// SetIOS sets the IOS image path used when the VM starts.
-func (vm *VM) SetIOS(path string) error {
-	return vm.native().SetIOS(path)
-}
-
-// SetNVRAM sets NVRAM size in kilobytes.
-func (vm *VM) SetNVRAM(kilobytes uint32) error {
-	return vm.native().SetNVRAM(kilobytes)
-}
-
-// SetSparseMemory controls sparse RAM allocation.
-func (vm *VM) SetSparseMemory(enabled bool) error {
-	return vm.native().SetSparseMemory(enabled)
-}
-
-// SetConfigRegister sets the startup configuration register.
-func (vm *VM) SetConfigRegister(value uint32) error {
-	return vm.native().SetConfigRegister(value)
-}
-
-// SetIdlePC sets the idle program counter.
-func (vm *VM) SetIdlePC(value uint64) error {
-	return vm.native().SetIdlePC(value)
-}
-
-// SetConsoleTCPPort selects a TCP console endpoint.
-func (vm *VM) SetConsoleTCPPort(port uint16) error {
-	return vm.native().SetConsoleTCPPort(port)
-}
-
-// PushConfig writes the supplied configs to the native NVRAM device. A nil slice keeps that config.
-func (vm *VM) PushConfig(startup, private []byte) error {
-	return vm.native().PushConfig(startup, private)
-}
-
-// Status returns the VM's current execution state.
-func (vm *VM) Status() (VMStatus, error) {
-	status, err := vm.native().Status()
-	return VMStatus(status), err
-}
-
-// SetRAM sets the VM's RAM size in megabytes.
-func (vm *VM) SetRAM(megabytes uint32) error {
-	return vm.native().SetRAM(megabytes)
-}
-
-// AddCard installs a card in a VM slot.
-func (vm *VM) AddCard(slot uint32, card string) error {
-	return vm.native().AddCard(slot, card)
-}
-
-// RemoveCard removes a card and its NIO bindings from a VM slot.
-func (vm *VM) RemoveCard(slot uint32) error {
-	return vm.native().RemoveCard(slot)
-}
-
-// AttachNIO binds a NIO to a VM slot and port.
-func (vm *VM) AttachNIO(slot, port uint32, nio *NIO) error {
-	return vm.native().AttachNIO(slot, port, nio.native())
-}
-
-// DetachNIO removes a NIO binding from a VM slot and port.
-func (vm *VM) DetachNIO(slot, port uint32) error {
-	return vm.native().DetachNIO(slot, port)
-}
-
-// Close releases the VM reference.
-func (vm *VM) Close() {
-	vm.native().Close()
-}
-
-// ExtractConfig copies the VM's NVRAM configuration into Go-owned memory.
-func (vm *VM) ExtractConfig() (ConfigData, error) {
-	data, err := vm.native().ExtractConfig()
-	return ConfigData(data), err
-}
-
-// CreateUDP creates a UDP NIO and returns an owned reference to it.
-func (r *Runtime) CreateUDP(config UDPConfig) (*NIO, error) {
-	handle, err := r.native().CreateUDP(binding.UDPConfig(config))
-	if err != nil {
-		return nil, err
+// Start cold-boots a stopped, halted or failed machine.
+func (m *Machine) Start() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle == nil {
+		return &errs.Operation{Op: "start", Kind: errs.ErrClosed}
 	}
-	return &NIO{handle: handle}, nil
-}
-
-// CreateUDPAuto creates a UDP NIO and returns its bound local port.
-func (r *Runtime) CreateUDPAuto(config UDPAutoConfig) (*NIO, uint16, error) {
-	handle, port, err := r.native().CreateUDPAuto(binding.UDPAutoConfig(config))
-	if err != nil {
-		return nil, 0, err
+	reason := (*C.char)(C.calloc(errorSize, 1))
+	if reason == nil {
+		return &errs.Operation{Op: "start", Kind: errs.ErrOutOfMemory}
 	}
-	return &NIO{handle: handle}, port, nil
-}
-
-// CreateTAP opens a host TAP device and returns an owned NIO reference.
-func (r *Runtime) CreateTAP(config TAPConfig) (*NIO, error) {
-	handle, err := r.native().CreateTAP(binding.TAPConfig(config))
-	if err != nil {
-		return nil, err
+	defer C.free(unsafe.Pointer(reason))
+	status := C.dyn_machine_start(m.handle, reason, errorSize)
+	if status != C.DYN_OK {
+		return operationError("start", status, C.GoString(reason))
 	}
-	return &NIO{handle: handle}, nil
+	return nil
 }
 
-// ConnectUDPAuto connects an auto UDP NIO to its remote endpoint once.
-func (nio *NIO) ConnectUDPAuto(remoteHost string, remotePort uint16) error {
-	return nio.native().ConnectUDPAuto(remoteHost, remotePort)
+// Pause suspends a running machine.
+func (m *Machine) Pause() error {
+	return m.control("pause")
 }
 
-// Delete removes an unused NIO and consumes its handle on success.
-func (nio *NIO) Delete() error {
-	return nio.native().Delete()
+// Resume continues a paused machine.
+func (m *Machine) Resume() error {
+	return m.control("resume")
 }
 
-// Stats returns the NIO's traffic counters.
-func (nio *NIO) Stats() (NIOStats, error) {
-	stats, err := nio.native().Stats()
-	return NIOStats(stats), err
+// Stop stops execution and waits for the native worker. A halted or failed
+// machine keeps its state.
+func (m *Machine) Stop() error {
+	return m.control("stop")
 }
 
-// Close releases the NIO reference.
-func (nio *NIO) Close() {
-	nio.native().Close()
-}
-
-// SetupFilter configures a filter already bound to the NIO.
-func (nio *NIO) SetupFilter(direction FilterDirection, options ...string) error {
-	return nio.native().SetupFilter(binding.FilterDirection(direction), options...)
-}
-
-// SetC7200NPE selects the processor engine before the router starts.
-func (vm *VM) SetC7200NPE(npe string) error {
-	return vm.native().SetC7200NPE(npe)
-}
-
-// SetC7200Midplane selects the chassis midplane before the router starts.
-func (vm *VM) SetC7200Midplane(midplane string) error {
-	return vm.native().SetC7200Midplane(midplane)
-}
-
-// SetC7200MACAddr sets the chassis base MAC address.
-func (vm *VM) SetC7200MACAddr(mac [6]byte) error {
-	return vm.native().SetC7200MACAddr(mac)
-}
-
-// CreateEthernetSwitch creates a switch and returns an owned reference.
-func (r *Runtime) CreateEthernetSwitch(name string) (*EthernetSwitch, error) {
-	handle, err := r.native().CreateEthernetSwitch(name)
-	if err != nil {
-		return nil, err
+// State reports the lifecycle state.
+func (m *Machine) State() (State, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle == nil {
+		return Stopped, &errs.Operation{Op: "state", Kind: errs.ErrClosed}
 	}
-	return &EthernetSwitch{handle: handle}, nil
+	return State(C.dyn_machine_state(m.handle)), nil
 }
 
-// AddNIO binds a NIO to the switch.
-func (sw *EthernetSwitch) AddNIO(nio *NIO) error {
-	return sw.native().AddNIO(nio.native())
+// Failure returns the reason for the Failed state, or an empty string.
+func (m *Machine) Failure() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle == nil {
+		return ""
+	}
+	size := C.dyn_machine_failure(m.handle, nil, 0)
+	if size == 0 {
+		return ""
+	}
+	buffer := (*C.char)(C.malloc(size + 1))
+	if buffer == nil {
+		return errs.ErrOutOfMemory.Error()
+	}
+	defer C.free(unsafe.Pointer(buffer))
+	C.dyn_machine_failure(m.handle, buffer, size+1)
+	return C.GoString(buffer)
 }
 
-// Close releases the switch reference.
-func (sw *EthernetSwitch) Close() {
-	sw.native().Close()
+// Close stops and releases the machine and removes its console socket.
+// Closing twice is a no-op.
+func (m *Machine) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle != nil {
+		C.dyn_machine_destroy(m.handle)
+		m.handle = nil
+	}
+	return nil
+}
+
+func (m *Machine) control(operation string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.handle == nil {
+		return &errs.Operation{Op: operation, Kind: errs.ErrClosed}
+	}
+	var status C.dyn_status
+	switch operation {
+	case "pause":
+		status = C.dyn_machine_pause(m.handle)
+	case "resume":
+		status = C.dyn_machine_resume(m.handle)
+	default:
+		status = C.dyn_machine_stop(m.handle)
+	}
+	if status != C.DYN_OK {
+		return operationError(operation, status, "")
+	}
+	return nil
+}
+
+func operationError(operation string, status C.dyn_status, reason string) error {
+	kind := errs.ErrSystem
+	switch status {
+	case C.DYN_ERR_INVALID_ARGUMENT:
+		kind = errs.ErrInvalidArgument
+	case C.DYN_ERR_INVALID_STATE:
+		kind = errs.ErrInvalidState
+	case C.DYN_ERR_SETUP:
+		kind = errs.ErrSetup
+	case C.DYN_ERR_NO_MEMORY:
+		kind = errs.ErrOutOfMemory
+	}
+	var cause error
+	if reason != "" {
+		cause = errs.Reason(reason)
+	}
+	return &errs.Operation{Op: operation, Kind: kind, Cause: cause}
 }

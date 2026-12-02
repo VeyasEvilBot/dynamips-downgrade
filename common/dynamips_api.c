@@ -1,4 +1,4 @@
-#include <dynamips/dynamips.h>
+#include "dynamips_runtime.h"
 
 const char *dyn_result_message(dyn_result result) {
   switch (result) {

@@ -1,0 +1,11 @@
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: dynamips-native
+Description: Dynamips native emulator core embedding API
+Version: 0.3.0
+Requires.private: libelf
+Libs: -L${libdir} -ldynamips-native -lasmjit -lminizip -lz -lelf -lstdc++ -lm -lpthread
+Cflags: -I${includedir}
