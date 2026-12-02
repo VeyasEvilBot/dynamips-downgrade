@@ -1,15 +1,20 @@
 # Emulator rewrite
 
-The goal is a small, composable C++23 emulator for Tethux. New CPU, memory,
-JIT and device work belongs in `src/`, using native modules and the existing
-AsmJit backend. The standalone C7200 boot path is the current integration
-checkpoint; the public Go bindings still use the legacy core. Do not confuse
-passing legacy integration tests with validating the new implementation.
+The goal is a small, composable C++23 emulator for Tethux that replaces the
+legacy core with the same platforms, cards and NIO endpoints: C7200, C3600,
+C2691, C3725, C3745 on MIPS and C2600, C1700 on PowerPC. The new core must be
+faster than legacy on every supported image; extra memory is acceptable when
+it buys speed. New CPU, memory, JIT and device work belongs in `src/`, using
+native modules and the existing AsmJit backend. The public C and Go bindings
+run on the new core only. Do not confuse passing legacy integration tests with
+validating the new implementation.
 
 Tethux in `../sme` owns topology, inventory, provider orchestration, storage
-leases, port allocation, and the external Ethernet fabric. Read the relevant
-Tethux consumer before choosing a replacement. Do not recreate these features
-inside Dynamips or pursue legacy hypervisor parity.
+leases, port allocation, and the external Ethernet fabric. Its Dynamips
+provider (`virt/emulator/dynamips`) is the main consumer and defines what the
+bindings must cover. Breaking it is acceptable; update the provider alongside
+binding changes. Do not recreate Tethux features inside Dynamips or pursue
+legacy hypervisor parity.
 
 Dynamips owns CPU execution, guest memory, interrupts, chassis, cards, device
 behavior, native machine state and lifecycle, native state-file formats,
@@ -42,13 +47,15 @@ RAM, mapped devices and callback contexts must outlive their users. Respect
 code-cache invalidation and LL/SC reservation rules when changing mappings or
 writing guest memory. Virtual CPU time is separate from host I/O timing.
 
-Keep existing public contracts. `bindings/README.md` and `bindings/schema/`
-document ownership and API scope; they are references, not a new binding-work
-assignment. Do not expand APIs or regenerate bindings incidentally. Audit
-callers, ownership, locking and failure behavior before replacing a mechanism.
-Keep C-facing declarations usable from C, preserve registry references and
-externally serialized native calls, and stop workers before freeing callback
-state. Do not call Go from native workers or let C++ exceptions cross the C ABI.
+`include/dynamips/dynamips.h` and the root Go package are the embedding API:
+one machine handle per router, configured through plain structs, with typed
+status errors. Grow it as hardware lands so every implemented platform, card,
+console, NIO and state-file feature can be created and configured; never
+expose hardware the core does not model. Keep it minimal and keep Go a thin
+wrapper over the C API. Audit callers, ownership, locking and failure behavior
+before replacing a mechanism. Keep C-facing declarations usable from C, and
+stop workers before freeing callback state. Do not call Go from native workers
+or let C++ exceptions cross the C ABI.
 
 ## Verification and history
 
@@ -59,7 +66,9 @@ core code. Separate multiple mise tasks with `:::`. Resolve compiler and clangd
 warnings. Use focused ASan/UBSan checks for ownership or low-level changes.
 
 For CPU and boot work, implement a bounded feature, test its semantics, and
-rerun the real IOS input when available. Use the next concrete failure as
+rerun the real IOS input when available. Every platform needs a real image
+booted to a usable CLI on both cores; pass it with `DYNAMIPS_IOS_IMAGE`. Any
+instruction an image executes must be implemented, not trapped around. Use the next concrete failure as
 feedback. A build or IOS banner does not prove CLI readiness, packet delivery,
 persistence or teardown safety. Do not replace real integration checks with
 mocks when the real input is available. When switching legacy implementations,
