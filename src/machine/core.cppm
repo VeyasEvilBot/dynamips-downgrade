@@ -60,6 +60,7 @@ struct definition {
   std::size_t ram_bytes;
   jit::devices::physical_range rom;
   std::span<const device_window> windows;
+  jit::devices::physical_range supplemental_ram{};
 };
 
 struct window_id {
@@ -111,7 +112,14 @@ public:
                                   std::span<const attachment> attachments = {},
                                   boot_mode mode = boot_mode::run) noexcept
       -> std::expected<std::unique_ptr<instance>, setup_error> {
-    if (model.ram_bytes == 0 || model.ram_bytes % mem::page_size ||
+    const let extra = model.supplemental_ram;
+    if ((extra.size &&
+         (extra.base.value < direct_size || extra.base.value % mem::page_size ||
+          extra.size % mem::page_size ||
+          extra.base.value >= jit::mmu::physical_size ||
+          extra.size > jit::mmu::physical_size - extra.base.value ||
+          extra.size > SIZE_MAX - model.ram_bytes)) ||
+        model.ram_bytes == 0 || model.ram_bytes % mem::page_size ||
         model.rom.size == 0 || model.rom.size % mem::page_size ||
         model.rom.base.value % mem::page_size ||
         model.rom.base.value < model.ram_bytes ||
@@ -131,7 +139,9 @@ public:
           range.base.value >= jit::mmu::physical_size ||
           range.size > jit::mmu::physical_size - range.base.value ||
           (range.base.value < model.rom.base.value + model.rom.size &&
-           model.rom.base.value < range.base.value + range.size))
+           model.rom.base.value < range.base.value + range.size) ||
+          (extra.size && range.base.value < extra.base.value + extra.size &&
+           extra.base.value < range.base.value + range.size))
         return std::unexpected(setup_error{setup_issue::invalid_definition, i});
       for (std::size_t j = 0; j < i; j++) {
         const let other = model.windows[j].range;
@@ -145,7 +155,9 @@ public:
       return std::unexpected(setup_error{setup_issue::invalid_firmware});
     try {
       let result = std::unique_ptr<instance>{new instance{model}};
-      let ram = host::map_zeroed(model.ram_bytes);
+      const let total_ram =
+          model.ram_bytes + static_cast<std::size_t>(extra.size);
+      let ram = host::map_zeroed(total_ram);
       let backing = host::allocate_aligned(
           mem::page_size, static_cast<std::size_t>(model.rom.size));
       if (!ram)
@@ -193,10 +205,11 @@ public:
         }
         pages += static_cast<std::size_t>(range.size / mem::page_size);
       }
-      let space =
-          mem::address_space::create(std::as_writable_bytes(std::span{
-                                         result->ram_.get(), model.ram_bytes}),
-                                     pages * 2, mem::backing_policy::tracked);
+      let space = mem::address_space::create(
+          std::as_writable_bytes(std::span{result->ram_.get(), total_ram}),
+          pages * 2, mem::backing_policy::tracked,
+          extra.size ? mem::ram_split{model.ram_bytes, extra.base}
+                     : mem::ram_split{});
       if (!space)
         return std::unexpected(setup_error{space.error()});
       result->memory_ = std::move(*space);
@@ -241,15 +254,23 @@ public:
           }
         }
       std::array<jit::physical::region, jit::physical::bus::capacity> regions;
+      if (attachments.size() + (extra.size ? 3 : 2) > regions.size())
+        return std::unexpected(setup_error{setup_issue::invalid_definition});
       std::size_t region_count = 0;
+      constexpr let ram_permissions = mem::permission::read |
+                                      mem::permission::write |
+                                      mem::permission::execute;
+      const let ram_bytes =
+          std::as_writable_bytes(std::span{result->ram_.get(), total_ram});
       regions[region_count++] = {{0},
                                  model.ram_bytes,
-                                 std::as_writable_bytes(std::span{
-                                     result->ram_.get(), model.ram_bytes}),
+                                 ram_bytes.first(model.ram_bytes),
                                  nullptr,
-                                 mem::permission::read |
-                                     mem::permission::write |
-                                     mem::permission::execute};
+                                 ram_permissions};
+      if (extra.size)
+        regions[region_count++] = {extra.base, extra.size,
+                                   ram_bytes.subspan(model.ram_bytes), nullptr,
+                                   ram_permissions};
       regions[region_count++] = {
           model.rom.base, model.rom.size,
           std::as_writable_bytes(std::span{

@@ -624,4 +624,19 @@ fn main() -> int {
   require(!failed_batch && failed_batch.error().index == 1 &&
               !(*batched)->load<std::uint32_t>({0}),
           "failed batch still flushes earlier edits");
+  constexpr mem::physical_address second_bank{0x20000000};
+  let split = mem::address_space::create(
+      ram, 1, mem::backing_policy::tracked, {mem::page_size, second_bank});
+  require(split && (*split)->map_ram({0x1000}, second_bank, rw).has_value(),
+          "map RAM beyond the physical address hole");
+  const std::array dma_bytes{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+  require((*split)->load_linked<std::uint32_t>({0x1000}).has_value() &&
+              (*split)->write_physical(second_bank, dma_bytes).has_value() &&
+              value_equals((*split)->load<std::uint32_t>({0x1000}), 0x01020304) &&
+              value_equals((*split)->store_conditional<std::uint32_t>({0x1000}, 7),
+                           false) &&
+              !(*split)->write_physical({mem::page_size}, dma_bytes) &&
+              !(*split)->write_physical({mem::page_size - 2}, dma_bytes),
+          "DMA reaches supplemental RAM, clears LL reservations and rejects holes");
+
 }

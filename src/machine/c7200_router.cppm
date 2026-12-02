@@ -39,8 +39,9 @@ import jit.execution;
 import jit.memory;
 
 export namespace dynamips::c7200 {
-// RAM ends below the first device window (GT64120 at 0x14000000).
-inline constexpr std::uint32_t max_ram_megabytes = 0x14000000 / (1024 * 1024);
+inline constexpr std::uint32_t max_ram_megabytes = 512;
+inline constexpr std::uint32_t base_ram_megabytes = 256;
+inline constexpr std::size_t mebibyte = 1024 * 1024;
 inline constexpr std::uint32_t nvram_kibibytes = 128;
 inline constexpr std::size_t nvram_bytes = nvram_kibibytes * 1024;
 
@@ -170,7 +171,10 @@ public:
         machine::attachment{pci_io, result->pcmcia_.descriptor()},
         machine::attachment{bootflash, result->flash_.descriptor()}};
     let model = npe400;
-    model.ram_bytes = std::size_t{options.ram_megabytes} * 1024 * 1024;
+    const let base_ram = std::min(options.ram_megabytes, base_ram_megabytes);
+    model.ram_bytes = base_ram * mebibyte;
+    model.supplemental_ram = {{0x20000000},
+                              (options.ram_megabytes - base_ram) * mebibyte};
     let board = machine::instance::create(model, *rom, ios ? &*ios : nullptr,
                                            attachments, options.boot);
     if (!board)
@@ -235,12 +239,15 @@ private:
                   {.nvram = {0xffffffffbe000000ULL},
                    .ios_entry = {ios_entry},
                    .elf_machine_id = machine_id,
-                   .ram_megabytes = options.ram_megabytes,
+                   .ram_megabytes =
+                       std::min(options.ram_megabytes, base_ram_megabytes),
                    .configuration_register = options.configuration_register,
                    .rom_megabytes = static_cast<std::uint32_t>(npe400.rom.size /
                                                                (1024 * 1024)),
                    .nvram_kibibytes = nvram_kibibytes,
-                   .iomem_megabytes = 0}},
+                   .iomem_megabytes =
+                       options.ram_megabytes -
+                       std::min(options.ram_megabytes, base_ram_megabytes)}},
         nvram_storage_(std::move(nvram_file)),
         nvram_{{0x1e000000}, nvram_storage_.bytes()},
         flash_storage_(std::move(flash)),

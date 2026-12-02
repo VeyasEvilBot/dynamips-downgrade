@@ -149,8 +149,8 @@ fn service_console(dynamips::host::console_transport &transport,
 namespace {
 namespace machine = dynamips::machine;
 using dynamips::boot::flush_consoles;
-using dynamips::boot::slice_blocks;
 using dynamips::boot::service_console;
+using dynamips::boot::slice_blocks;
 
 fn dump_console(dynamips::devices::c7200_iofpga &io) -> void {
   let &uart = *io.descriptor().endpoint;
@@ -329,6 +329,7 @@ struct options {
   bool stdio_console = false;
   std::string_view platform = "c7200";
   std::string_view chassis{};
+  std::uint32_t ram_megabytes = dynamips::c7200::base_ram_megabytes;
 };
 
 fn run(const options &config) -> int {
@@ -364,8 +365,10 @@ fn run(const options &config) -> int {
                    config.platform, config.chassis);
       return 1;
     }
-    let router = c7200::router::create(
-        {.image = config.ios, .rom = config.rom, .boot = mode});
+    let router = c7200::router::create({.image = config.ios,
+                                        .rom = config.rom,
+                                        .ram_megabytes = config.ram_megabytes,
+                                        .boot = mode});
     return run_router(router, config.rom, config.ios, config.budget,
                       config.dump_ir, config.console_path, config.dump_state,
                       config.stdio_console);

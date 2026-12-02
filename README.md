@@ -252,6 +252,9 @@ nine-bit thresholds, sticky alarms and retained nonvolatile settings. START
 performs one synchronous conversion; conversion/EEPROM-write latency and
 continuous conversion scheduling remain unmodeled.
 
+The NPE-400 accepts up to 512 MiB of RAM. The first 256 MiB starts at
+physical address zero, and supplemental I/O memory starts at `0x20000000`.
+
 The NPE-400 environment ADC exposes configurable raw voltage inputs with a
 nominal midpoint default. PSU enable bits gate their corresponding inputs;
 conversion latency is not modeled. The CL-PD6729 exposes two empty PCMCIA

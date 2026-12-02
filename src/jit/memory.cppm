@@ -70,6 +70,12 @@ enum class mapping_error {
   invalid_operation
 };
 
+// The optional second RAM bank follows the first in host backing.
+struct ram_split {
+  std::size_t offset;
+  physical_address base;
+};
+
 enum class update_kind : std::uint8_t { ram, device, protect, unmap };
 struct device;
 
@@ -383,11 +389,18 @@ public:
 
   [[nodiscard]] static fn
   create(std::span<std::byte> ram, std::size_t mapping_capacity,
-         backing_policy backing = backing_policy::borrowed) noexcept
+         backing_policy backing = backing_policy::borrowed,
+         ram_split split = {}) noexcept
       -> std::expected<std::unique_ptr<address_space>, mapping_error> {
+    if (split.base.value &&
+        (split.offset == 0 || split.offset >= ram.size() ||
+         split.base.value <= split.offset || split.offset % page_size ||
+         split.base.value % page_size ||
+         ram.size() - split.offset > UINT64_MAX - split.base.value))
+      return std::unexpected(mapping_error::invalid_physical_range);
     try {
-      let result =
-          std::unique_ptr<address_space>{new address_space{ram, backing}};
+      let result = std::unique_ptr<address_space>{
+          new address_space{ram, backing, split}};
       if (mapping_capacity > result->mappings_.max_size())
         return std::unexpected(mapping_error::capacity_exhausted);
       result->mappings_.reserve(mapping_capacity);
@@ -409,11 +422,10 @@ public:
   [[nodiscard]] fn map_ram(virtual_address address, physical_address physical,
                             permission permissions) noexcept
       -> std::expected<void, mapping_error> {
-    if (physical.value > ram_.size() ||
-        page_size > ram_.size() - physical.value)
+    const let bytes = ram_range(physical, page_size);
+    if (bytes.empty())
       return std::unexpected(mapping_error::invalid_physical_range);
-    return map({address, physical, ram_.data() + physical.value, nullptr,
-                permissions});
+    return map({address, physical, bytes.data(), nullptr, permissions});
   }
 
   // Borrowed backing stays stable and unmodified while executable code is
@@ -423,7 +435,7 @@ public:
       -> std::expected<void, mapping_error> {
     if (backing.size() != page_size)
       return std::unexpected(mapping_error::invalid_physical_range);
-    if (physical.value < ram_.size())
+    if (!ram_range(physical, 1).empty())
       return std::unexpected(mapping_error::physical_conflict);
     const let begin = reinterpret_cast<std::uintptr_t>(backing.data());
     const let ram = reinterpret_cast<std::uintptr_t>(ram_.data());
@@ -438,7 +450,7 @@ public:
                                physical_address physical, device &target,
                                permission permissions) noexcept
       -> std::expected<void, mapping_error> {
-    if (physical.value < ram_.size())
+    if (!ram_range(physical, 1).empty())
       return std::unexpected(mapping_error::physical_conflict);
     if ((static_cast<unsigned>(permissions) &
          static_cast<unsigned>(permission::execute)) != 0)
@@ -595,12 +607,24 @@ public:
     return true;
   }
 
+  [[nodiscard]] fn read_physical(physical_address address,
+                                  std::size_t size) const noexcept
+      -> std::expected<std::span<const std::byte>, fault> {
+    const let bytes = ram_range(address, size);
+    if (bytes.size() != size)
+      return std::unexpected(fault{{address.value},
+                                   fault_reason::bus,
+                                   access_kind::read,
+                                   access_size::byte});
+    return bytes;
+  }
+
   // DMA/debugger/restore writes share CPU coherency and reservation tracking.
   [[nodiscard]] fn write_physical(physical_address address,
                                    std::span<const std::byte> bytes) noexcept
       -> std::expected<void, fault> {
-    if (address.value > ram_.size() ||
-        bytes.size() > ram_.size() - address.value)
+    const let destination = ram_range(address, bytes.size());
+    if (destination.size() != bytes.size())
       return std::unexpected(fault{{address.value},
                                    fault_reason::bus,
                                    access_kind::write,
@@ -608,9 +632,8 @@ public:
     if (bytes.empty())
       return {};
     clear_reservation();
-    let *host = ram_.data() + address.value;
-    std::memmove(host, bytes.data(), bytes.size());
-    written(host, bytes.size());
+    std::memmove(destination.data(), bytes.data(), bytes.size());
+    written(destination.data(), destination.size());
     return {};
   }
 
@@ -704,6 +727,7 @@ private:
   native_store store_;
   std::span<std::byte> ram_;
   const backing_policy backing_;
+  const ram_split split_;
   std::vector<std::uint64_t> write_versions_;
   std::uint64_t external_generation_ = 0;
 
@@ -725,9 +749,26 @@ private:
   translation_callback translate_ = nullptr;
   translation_effect translation_effect_ = translation_effect::opaque;
 
-  explicit address_space(std::span<std::byte> ram,
-                         backing_policy backing) noexcept
-      : ram_(ram), backing_(backing) {}
+  explicit address_space(std::span<std::byte> ram, backing_policy backing,
+                         ram_split split) noexcept
+      : ram_(ram), backing_(backing), split_(split) {}
+
+  fn ram_range(physical_address address, std::size_t size) const noexcept
+      -> std::span<std::byte> {
+    let bank = ram_;
+    let offset = address.value;
+    if (split_.base.value) {
+      if (address.value >= split_.base.value) {
+        bank = ram_.subspan(split_.offset);
+        offset -= split_.base.value;
+      } else {
+        bank = ram_.first(split_.offset);
+      }
+    }
+    if (offset > bank.size() || size > bank.size() - offset)
+      return {};
+    return bank.subspan(static_cast<std::size_t>(offset), size);
+  }
 
   // Widens the RAM hull by range; native stores never touch other memory.
   inline fn include_ram(std::span<const std::byte> range,
@@ -872,7 +913,8 @@ private:
     let &hint = backing_hints_[page & (backing_hints_.size() - 1)];
     const let host = reinterpret_cast<std::uintptr_t>(value.host);
     const let target = reinterpret_cast<std::uintptr_t>(value.target);
-    if (value.physical.value >= ram_.size() &&
+    const bool external = ram_range(value.physical, 1).empty();
+    if (external &&
         (seen_backing_[seen_index / 64] & bit) &&
         !(hint.tag == (value.physical.value | 1) && hint.host == host &&
           hint.target == target && hint.read_only == value.read_only))
@@ -891,7 +933,7 @@ private:
         return std::unexpected(mapping_error::capacity_exhausted);
       mappings_.insert(found, value);
     }
-    if (value.physical.value >= ram_.size()) {
+    if (external) {
       // Bits never clear: unset proves absence; hint misses use the exact scan.
       seen_backing_[seen_index / 64] |= bit;
       hint = {value.physical.value | 1, host, target, value.read_only};

@@ -15,6 +15,7 @@ fn main(int argc, char **argv) -> int {
     std::optional<std::string_view> console_path;
     std::optional<std::uint64_t> budget;
     std::string_view platform = "c7200", chassis;
+    dynamips::boot::options config;
     bool stdio_console = false;
     bool dump_ir = false;
     bool dump_state = false;
@@ -24,6 +25,7 @@ fn main(int argc, char **argv) -> int {
       if (argument == "--help") {
         std::println(
             "Usage: c7200-boot [--rom ELF] [--ios ELF_OR_ZIP] [--budget N] "
+            "[--ram MB] "
             "[--stdio | --console PATH] [--dump-state] [--dump-ir] "
             "[--stop-at-handoff] [--platform c7200|c3600] "
             "[--chassis 3620|3640|3660]\n"
@@ -64,7 +66,7 @@ fn main(int argc, char **argv) -> int {
       }
       if ((argument != "--rom" && argument != "--ios" &&
            argument != "--budget" && argument != "--platform" &&
-           argument != "--chassis") ||
+           argument != "--chassis" && argument != "--ram") ||
           i + 1 == argc) {
         std::println(stderr, "boot: invalid option or missing value: {}",
                      argument);
@@ -79,7 +81,15 @@ fn main(int argc, char **argv) -> int {
         platform = argv[i];
       else if (argument == "--chassis")
         chassis = argv[i];
-      else {
+      else if (argument == "--ram") {
+        const std::string_view value{argv[i]};
+        const let [end, error] = std::from_chars(
+            value.data(), value.data() + value.size(), config.ram_megabytes);
+        if (error != std::errc{} || end != value.data() + value.size()) {
+          std::println(stderr, "boot: invalid RAM size: {}", value);
+          return 1;
+        }
+      } else {
         const std::string_view text{argv[i]};
         std::uint64_t limit = 0;
         const let parsed =
@@ -94,7 +104,7 @@ fn main(int argc, char **argv) -> int {
     }
     return dynamips::boot::run({rom, ios, budget, dump_ir, stop_at_handoff,
                                 console_path, dump_state, stdio_console, platform,
-                                chassis});
+                                chassis, config.ram_megabytes});
   } catch (const std::exception &error) {
     std::println(stderr, "boot: {}", error.what());
     return 1;
