@@ -70,6 +70,11 @@ images each reach the console and answer `show version`. The C3600 uses
 in-memory bootflash and NVRAM. Network modules, NIO endpoints and C3600
 support in the C and Go embedding APIs remain future work.
 
+On Linux amd64, a paired release boot check pinned both cores to one host
+CPU. Time to a CLI that answered `show version | include uptime` was 3.8 s
+vs. 6.8 s on the 3620, 4.5 s vs. 8.5 s on the 3640, and 8.5 s vs. 10.0 s on
+the 3660 (new core vs. legacy).
+
 | Area | Implemented in the new core | Remaining limits |
 | --- | --- | --- |
 | CPU/JIT | MIPS64 integer operations including traps and overflow-checked ADD/SUB, branches and delay slots, HI/LO, CP0, LL/SC, COP1 bit, register and memory transfers | No full floating-point implementation |
