@@ -145,15 +145,50 @@ fn setup_errors() -> bool {
   };
   options = {};
   options.platform = runtime::platform::c1700;
-  runtime::machine_options card;
-  card.cards.push_back({1, "PA-FE-TX"});
+  runtime::machine_options model;
+  model.cards.push_back({1, "PA-4T+"});
+  runtime::machine_options slot;
+  slot.cards.push_back({7, "PA-FE-TX"});
+  runtime::machine_options port;
+  port.cards.push_back({1, "PA-FE-TX"});
+  port.links.push_back({1, 1, 0, "127.0.0.1", 9});
+  runtime::machine_options module;
+  module.platform = runtime::platform::c3600;
+  module.cards.push_back({1, "NM-1FE-TX"});
   runtime::machine_options consoles;
   consoles.console_socket = "/tmp/unused.sock";
   consoles.console_port = 1;
-  return check(unsupported(options) && unsupported(card) &&
-                   unsupported(consoles),
-               "unmodeled platforms, cards and conflicting consoles are "
-               "typed unsupported errors");
+  if (!check(unsupported(options) && unsupported(model) && unsupported(slot) &&
+                 unsupported(port) && unsupported(module) &&
+                 unsupported(consoles),
+             "unmodeled platforms, cards, slots, ports and conflicting "
+             "consoles are typed unsupported errors"))
+    return false;
+  runtime::machine_options empty;
+  empty.links.push_back({1, 0, 0, "127.0.0.1", 9});
+  let unfitted = runtime::machine::create(empty);
+  return check(!unfitted && unfitted.error().message.contains("slot"),
+               "a link to an empty slot is a setup error");
+}
+
+// C7200 cards and UDP links are fitted at create; a restart releases the
+// bound local port before the new router binds it again.
+fn cards_and_links() -> bool {
+  runtime::machine_options options;
+  options.cards.push_back({0, "C7200-IO-FE"});
+  options.cards.push_back({1, "PA-FE-TX"});
+  const std::uint16_t local = free_port();
+  options.links.push_back({1, 0, local, "127.0.0.1", free_port()});
+  let created = runtime::machine::create(options);
+  if (!check(created.has_value(), "create a C7200 with cards and a UDP link"))
+    return false;
+  let &machine = **created;
+  return check(
+      machine.start().has_value() &&
+          wait_for(machine, machine_state::failed, std::chrono::seconds{30}) &&
+          machine.start().has_value() &&
+          wait_for(machine, machine_state::failed, std::chrono::seconds{30}),
+      "a machine with a bound UDP link cold-restarts");
 }
 
 // Configurations reach the IOS NVRAM layout in the state directory, survive
@@ -357,7 +392,7 @@ fn ios_config(const char *image,
 } // namespace
 
 fn main() -> int {
-  if (!setup_errors() || !persistence() || !rom_only())
+  if (!setup_errors() || !persistence() || !rom_only() || !cards_and_links())
     return 1;
   const char *image = std::getenv("DYNAMIPS_IOS_IMAGE");
   // DYNAMIPS_C3600_IMAGE boots a C3640 image through the same checks.

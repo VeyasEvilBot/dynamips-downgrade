@@ -372,9 +372,12 @@ The configuration already names every platform, chassis, card and UDP link
 the Tethux provider needs. The API grows only with implemented hardware:
 creating a machine with a platform, chassis, card, link or MAC address the
 core does not model yet fails with `ErrUnsupported` rather than being ignored.
-Today that accepts the C7200 NPE-400 on a VXR midplane and the C3620,
-C3640 and C3660 (`chassis` "3620", "3640" or "3660"; 3640 by default), each
-with NVRAM persistence and either console.
+Today that accepts the C7200 NPE-400 on a VXR midplane, with a C7200-IO-FE
+in slot 0, PA-FE-TX adapters in slots 1–6 and a UDP link on port 0 of each,
+and the C3620, C3640 and C3660 (`chassis` "3620", "3640" or "3660"; 3640 by
+default) without network modules, each with NVRAM persistence and either
+console. A link to an empty slot is a setup error; a restart releases the
+link's local port before binding it again.
 
 `mise run build:native` installs `libdynamips-native.a`, its static AsmJit,
 minizip and zlib archives, the header and `pkgconfig/dynamips-native.pc` into

@@ -50,6 +50,9 @@ func TestUnsupportedHardware(t *testing.T) {
 		"chassis":       {Chassis: "npe-g2"},
 		"both consoles": {ConsoleSocket: filepath.Join(t.TempDir(), "c.sock"),
 			ConsolePort: 1},
+		"card model":   {Cards: []dynamips.Card{{Slot: 1, Model: "PA-4T+"}}},
+		"card slot":    {Cards: []dynamips.Card{{Slot: 7, Model: "PA-FE-TX"}}},
+		"C3600 module": {Platform: dynamips.C3600, Cards: []dynamips.Card{{Slot: 1, Model: "NM-1FE-TX"}}},
 	} {
 		if _, err := dynamips.New(config); !errors.Is(err, errs.ErrUnsupported) {
 			t.Errorf("%s: %v", name, err)
@@ -57,6 +60,44 @@ func TestUnsupportedHardware(t *testing.T) {
 	}
 	if _, err := dynamips.New(dynamips.Config{MACAddress: []byte{1}}); !errors.Is(err, errs.ErrInvalidArgument) {
 		t.Errorf("short MAC address: %v", err)
+	}
+}
+
+// C7200 adapters and UDP links are fitted at creation, and a restart rebinds
+// the link's local port.
+func TestCardsAndLinks(t *testing.T) {
+	socket, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := uint16(socket.LocalAddr().(*net.UDPAddr).Port) //nolint:gosec // UDP ports fit in 16 bits.
+	if err := socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+	machine, err := dynamips.New(dynamips.Config{
+		Cards: []dynamips.Card{{Slot: 0, Model: "C7200-IO-FE"},
+			{Slot: 1, Model: "PA-FE-TX"}},
+		Links: []dynamips.UDPLink{{Slot: 1, LocalPort: local,
+			RemoteHost: "127.0.0.1", RemotePort: 9}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := machine.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	for range 2 {
+		if err := machine.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, machine, dynamips.Failed, 30*time.Second)
+	}
+	_, err = dynamips.New(dynamips.Config{Links: []dynamips.UDPLink{{Slot: 2,
+		LocalPort: local, RemoteHost: "127.0.0.1", RemotePort: 9}}})
+	if !errors.Is(err, errs.ErrSetup) {
+		t.Errorf("link to an empty slot: %v", err)
 	}
 }
 

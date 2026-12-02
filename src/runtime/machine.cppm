@@ -112,6 +112,11 @@ class machine {
 
   router_handle router_;
 
+  fn has_router() const noexcept -> bool {
+    return std::visit([](const let &router) { return router != nullptr; },
+                      router_);
+  }
+
   template <typename Visitor> fn with_router(Visitor &&visitor) {
     return std::visit([&](let &router) { return visitor(*router); }, router_);
   }
@@ -172,12 +177,16 @@ public:
     join();
     try {
       // A finished guest restarts from a cold boot with fresh firmware state.
-      if (used_) {
-        if (const let flushed =
-                with_router([](let &router) { return router.flush(); }))
-          return std::unexpected(session_error{
-              flushed, std::format("state files: {}", flushed.message())});
-        // On failure the previous router stays usable for read_config.
+      if (used_ || !has_router()) {
+        if (has_router())
+          if (const let flushed =
+                  with_router([](let &router) { return router.flush(); }))
+            return std::unexpected(session_error{
+                flushed, std::format("state files: {}", flushed.message())});
+        // UDP links rebind their local ports, so the old router goes first.
+        // Without links it stays usable for read_config if the build fails.
+        if (!options_.links.empty())
+          router_ = {};
         let router = build(false);
         if (!router)
           return std::unexpected(router.error());
@@ -251,6 +260,8 @@ public:
     const let current = state();
     if (current == machine_state::running || current == machine_state::paused)
       return std::unexpected(invalid_state("stop the machine first"));
+    if (!has_router())
+      return std::unexpected(invalid_state("the last start failed"));
     try {
       return with_router(
           [&](let &router) -> std::expected<bool, session_error> {
@@ -294,12 +305,17 @@ private:
         return unsupported("only the NPE-400 is implemented");
       if (!options.midplane.empty() && options.midplane != "vxr")
         return unsupported("only the VXR midplane is implemented");
+      for (const let &link : options.links)
+        if (link.port != 0)
+          return unsupported("C7200 FastEthernet adapters have only port 0");
       break;
     case platform::c3600:
       if (!c3600_chassis(options.chassis))
         return unsupported("C3600 chassis must be 3620, 3640 or 3660");
       if (!options.midplane.empty())
         return unsupported("only the C7200 has a midplane");
+      if (!options.cards.empty() || !options.links.empty())
+        return unsupported("C3600 network modules are not implemented yet");
       break;
     default:
       return unsupported("platform is not implemented on the native core yet");
@@ -307,9 +323,6 @@ private:
     if (options.mac_address)
       return unsupported("chassis MAC address programming is not "
                          "implemented yet");
-    if (!options.cards.empty() || !options.links.empty())
-      return unsupported("port adapters and NIO links are not implemented "
-                         "yet");
     return std::nullopt;
   }
 
@@ -377,6 +390,27 @@ private:
       return std::unexpected(session_error{
           created.error(),
           c7200::describe(created.error(), router.rom, router.image)});
+    // Unmodeled cards and slots are unsupported rather than setup failures.
+    const let configuration = [&](const c7200::router_error &error) {
+      const let *issue = std::get_if<c7200::router_issue>(&error.cause);
+      std::string message =
+          c7200::describe(error, router.rom, router.image);
+      if (issue && (*issue == c7200::router_issue::unsupported_card ||
+                    *issue == c7200::router_issue::invalid_slot ||
+                    *issue == c7200::router_issue::invalid_port))
+        return session_error{session_issue::unsupported, std::move(message)};
+      return session_error{error, std::move(message)};
+    };
+    for (const let &card : options_.cards)
+      if (const let fitted = (*created)->add_card(card.slot, card.model);
+          !fitted)
+        return std::unexpected(configuration(fitted.error()));
+    for (const let &link : options_.links)
+      if (const let attached = (*created)->attach_udp(
+              link.slot, link.port, link.local_port, link.remote_host,
+              link.remote_port);
+          !attached)
+        return std::unexpected(configuration(attached.error()));
     return router_handle{std::move(*created)};
   }
 
