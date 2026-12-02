@@ -41,7 +41,7 @@ func run(image string, ram uint32) (runErr error) {
 	}
 	defer func() { runErr = errors.Join(runErr, os.RemoveAll(directory)) }()
 	socket := filepath.Join(directory, "console.sock")
-	machine, err := dynamips.NewC7200(dynamips.C7200{Image: image, ConsoleSocket: socket, RAMMegabytes: ram})
+	machine, err := dynamips.New(dynamips.Config{Image: image, ConsoleSocket: socket, RAMMegabytes: ram})
 	if err != nil {
 		return err
 	}

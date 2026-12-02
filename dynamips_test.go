@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -32,19 +33,70 @@ func waitFor(t *testing.T, machine *dynamips.Machine, want dynamips.State, limit
 }
 
 func TestSetupErrors(t *testing.T) {
-	_, err := dynamips.NewC7200(dynamips.C7200{Image: "/nonexistent/ios.bin"})
+	_, err := dynamips.New(dynamips.Config{Image: "/nonexistent/ios.bin"})
 	if !errors.Is(err, errs.ErrSetup) || !bytes.Contains([]byte(err.Error()), []byte("/nonexistent")) {
 		t.Fatalf("missing image: %v", err)
 	}
-	_, err = dynamips.NewC7200(dynamips.C7200{RAMMegabytes: 4096})
+	_, err = dynamips.New(dynamips.Config{RAMMegabytes: 4096})
 	if !errors.Is(err, errs.ErrSetup) {
 		t.Fatalf("oversized RAM: %v", err)
 	}
 }
 
+func TestUnsupportedHardware(t *testing.T) {
+	for name, config := range map[string]dynamips.Config{
+		"platform": {Platform: dynamips.C1700},
+		"chassis":  {Chassis: "npe-g2"},
+		"both consoles": {ConsoleSocket: filepath.Join(t.TempDir(), "c.sock"),
+			ConsolePort: 1},
+	} {
+		if _, err := dynamips.New(config); !errors.Is(err, errs.ErrUnsupported) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := dynamips.New(dynamips.Config{MACAddress: []byte{1}}); !errors.Is(err, errs.ErrInvalidArgument) {
+		t.Errorf("short MAC address: %v", err)
+	}
+}
+
+// Provisioned configurations live in the native nvram file of the state
+// directory and survive a new machine.
+func TestPersistence(t *testing.T) {
+	directory := t.TempDir()
+	machine, err := dynamips.New(dynamips.Config{
+		StateDirectory: directory,
+		StartupConfig:  []byte("hostname P1\nend\n"),
+		PrivateConfig:  []byte{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := machine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	machine, err = dynamips.New(dynamips.Config{StateDirectory: directory})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := machine.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	startup, private, err := machine.ReadConfig()
+	if err != nil || string(startup) != "hostname P1\nend\n" || private == nil || len(private) != 0 {
+		t.Fatalf("read config: %q %q %v", startup, private, err)
+	}
+	for _, name := range []string{"nvram", "bootflash"} {
+		if _, err := os.Stat(filepath.Join(directory, name)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // Without IOS the ROM finds no entry point; the failure is reported, not hidden.
 func TestROMOnlyLifecycle(t *testing.T) {
-	machine, err := dynamips.NewC7200(dynamips.C7200{})
+	machine, err := dynamips.New(dynamips.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +123,15 @@ func TestROMOnlyLifecycle(t *testing.T) {
 	if _, err := machine.State(); !errors.Is(err, errs.ErrClosed) {
 		t.Fatalf("state after close: %v", err)
 	}
+}
+
+// iosLimit bounds one IOS boot; DYNAMIPS_IOS_SECONDS raises it for slow
+// debug builds.
+func iosLimit() time.Duration {
+	if seconds, err := strconv.Atoi(os.Getenv("DYNAMIPS_IOS_SECONDS")); err == nil && seconds > 0 {
+		return time.Duration(seconds) * time.Second
+	}
+	return 5 * time.Minute
 }
 
 func readUntil(t *testing.T, conn net.Conn, want string, limit time.Duration) {
@@ -101,7 +162,7 @@ func TestIOSConsole(t *testing.T) {
 		t.Skip("set DYNAMIPS_IOS_IMAGE to boot a real C7200 image")
 	}
 	socket := filepath.Join(t.TempDir(), "console.sock")
-	machine, err := dynamips.NewC7200(dynamips.C7200{Image: image, ConsoleSocket: socket})
+	machine, err := dynamips.New(dynamips.Config{Image: image, ConsoleSocket: socket})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +185,7 @@ func TestIOSConsole(t *testing.T) {
 		if _, err := conn.Write([]byte("\r")); err != nil {
 			t.Fatal(err)
 		}
-		readUntil(t, conn, "Router", 3*time.Minute)
+		readUntil(t, conn, "Router", iosLimit())
 		if round == 1 {
 			if _, err := conn.Write([]byte("show version\r")); err != nil {
 				t.Fatal(err)
@@ -145,4 +206,110 @@ func TestIOSConsole(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, machine, dynamips.Stopped, time.Second)
+}
+
+func freePort(t *testing.T) uint16 {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := listener.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	return uint16(listener.Addr().(*net.TCPAddr).Port)
+}
+
+func dialConsole(t *testing.T, port uint16) net.Conn {
+	t.Helper()
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+	for range 50 {
+		if conn, err := net.Dial("tcp", address); err == nil {
+			return conn
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatalf("no Telnet console on %s", address)
+	return nil
+}
+
+// promptUntil presses RETURN until want appears on the console.
+func promptUntil(t *testing.T, conn net.Conn, want string, limit time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	var output []byte
+	buffer := make([]byte, 4096)
+	for !bytes.Contains(output, []byte(want)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("console did not show %q; tail %q", want, output[max(0, len(output)-300):])
+		}
+		if _, err := conn.Write([]byte("\r")); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			count, err := conn.Read(buffer)
+			output = append(output, buffer[:count]...)
+			if err != nil {
+				break
+			}
+		}
+	}
+}
+
+// IOS applies a provisioned startup-config, saves a change over Telnet and
+// boots the saved configuration again.
+func TestIOSTelnetConfig(t *testing.T) {
+	image := os.Getenv("DYNAMIPS_IOS_IMAGE")
+	if image == "" {
+		t.Skip("set DYNAMIPS_IOS_IMAGE to boot a real C7200 image")
+	}
+	port := freePort(t)
+	machine, err := dynamips.New(dynamips.Config{
+		Image:          image,
+		StateDirectory: t.TempDir(),
+		ConsolePort:    port,
+		StartupConfig:  []byte("hostname G7\nend\n"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := machine.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := machine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	conn := dialConsole(t, port)
+	promptUntil(t, conn, "G7>", iosLimit())
+	if _, err := conn.Write([]byte("enable\rconfigure terminal\rhostname G8\rend\rwrite memory\r")); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, conn, "[OK]", time.Minute)
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := machine.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	startup, _, err := machine.ReadConfig()
+	if err != nil || !bytes.Contains(startup, []byte("hostname G8")) {
+		t.Fatalf("saved config: %q %v", startup, err)
+	}
+	if err := machine.Start(); err != nil {
+		t.Fatal(err)
+	}
+	conn = dialConsole(t, port)
+	defer func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	promptUntil(t, conn, "G8>", iosLimit())
 }

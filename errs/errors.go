@@ -18,6 +18,8 @@ var (
 	ErrIO = errors.New("I/O error")
 	// ErrClosed reports use of a closed handle.
 	ErrClosed = errors.New("closed")
+	// ErrUnsupported reports hardware the native core does not model.
+	ErrUnsupported = errors.New("unsupported")
 )
 
 // Reason is the native explanation attached as an Operation cause.

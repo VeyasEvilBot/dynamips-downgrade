@@ -261,10 +261,16 @@ fn run(const char *rom_path, const char *ios_path,
           std::println(stderr, "boot: {} at PC {:#x}",
                        jit::amd64::message({guest->execution}), guest->pc);
         } else if (guest->code == jit::dispatch_error_code::memory) {
-          std::println(stderr,
-                       "boot blocked at PC {:#x}: memory fault {} at {:#x}",
-                       guest->pc, static_cast<unsigned>(guest->access.reason),
-                       guest->access.address.value);
+          std::println(
+              stderr,
+              "boot blocked at PC {:#x} ({:#010x}): memory fault {} at {:#x} "
+              "({} of {} bytes)",
+              guest->pc, word.value_or(0),
+              static_cast<unsigned>(guest->access.reason),
+              guest->access.address.value,
+              guest->access.access == jit::memory::access_kind::write ? "write"
+                                                                       : "read",
+              static_cast<unsigned>(guest->access.size));
           const let physical = machine::physical(guest->access.address.value);
           for (const let &window : model.windows)
             if (physical && *physical >= window.range.base.value &&

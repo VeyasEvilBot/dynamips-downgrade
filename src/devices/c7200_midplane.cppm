@@ -67,6 +67,8 @@ private:
       return std::unexpected(jit::memory::device_error::unsupported_size);
     let &self = *static_cast<c7200_midplane *>(context);
     switch (access.address.value - 0x1e800000) {
+    // Read while IOS builds its configuration; zero in the reference model.
+    case 0x00:
     case 0x10:
     case 0x11:
     case 0x12:

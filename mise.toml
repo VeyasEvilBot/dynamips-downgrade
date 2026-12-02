@@ -134,7 +134,7 @@ test -n "${DYNAMIPS_IOS_IMAGE:-}" || { echo 'set DYNAMIPS_IOS_IMAGE to a local C
 xmake build -y runtime-test && xmake run runtime-test
 export PKG_CONFIG_PATH="$PWD/build/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 # Go's cache does not track changes to external native archives.
-go test -a . -run '^TestIOSConsole$' -count=1 -v -timeout=15m
+go test -a . -run '^TestIOS' -count=1 -v -timeout=30m
 """
 
 [tasks."lint:go"]

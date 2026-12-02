@@ -9,7 +9,7 @@ import (
 
 // Boot a C7200 whose console clients connect to a Unix socket.
 func Example() {
-	machine, err := dynamips.NewC7200(dynamips.C7200{
+	machine, err := dynamips.New(dynamips.Config{
 		Image:         os.Getenv("DYNAMIPS_IOS_IMAGE"),
 		ConsoleSocket: "/tmp/router.sock",
 		RAMMegabytes:  256,

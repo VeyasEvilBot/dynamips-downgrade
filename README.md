@@ -53,18 +53,22 @@ Router#
 
 The real-image CLI check enters enable mode, completes `show version` and
 `show ip interface brief`, then stops the emulator cleanly. The configuration
-has empty card slots, so its interface table has no rows. Packet delivery,
-persistent storage and other IOS images remain unvalidated. Erased, unformatted
+has empty card slots, so its interface table has no rows. The embedded runtime
+also boots IOS from a provisioned startup-config over its Telnet console, saves
+a changed configuration with `write memory` to the native NVRAM file and boots
+it again. IOS 15.2S and 15.3XB C7200 images execute the trap, overflow-checked
+arithmetic, 64-bit variable shift and FPU move instructions they need. Packet
+delivery, other platforms and the I/O controller remain unvalidated. Erased, unformatted
 bootflash still produces a filesystem warning at startup. Cisco images are not
 distributed here.
 
 | Area | Implemented in the new core | Remaining limits |
 | --- | --- | --- |
-| CPU/JIT | MIPS64 integer operations, branches and delay slots, HI/LO, CP0, LL/SC, COP1 bit and memory transfers | Incomplete ISA; no full floating-point implementation |
+| CPU/JIT | MIPS64 integer operations including traps and overflow-checked ADD/SUB, branches and delay slots, HI/LO, CP0, LL/SC, COP1 bit, register and memory transfers | No full floating-point implementation |
 | IR | Compact 16-byte nodes, bounded storage, readable printing and optimization passes | More lowering and optimization work remains |
 | Memory | CPU-owned segments/privilege and TLB translation, physical regions, big-endian RAM/MMIO, coherent physical RAM writes | Wider CPU models and DMA devices remain |
 | Code dispatch | Native AMD64 blocks, writable guest code, byte-change checks and CACHE maintenance | More profiling and architectural validation needed |
-| Machine | ELF/ZIP loading, built-in ROM, NPE-400 geometry with 1–320 MiB RAM, bounded ROMMON variable updates, direct terminal, optional Unix console and an embedded worker-thread lifecycle with reattachable console | The standalone CLI accepts one console client per run; persistence parity is not established |
+| Machine | ELF/ZIP loading, built-in ROM, NPE-400 geometry with 1–320 MiB RAM, bounded ROMMON variable updates, direct terminal, optional Unix or Telnet console, an embedded worker-thread lifecycle with reattachable console, and NVRAM/bootflash state files with IOS NVRAM-filesystem startup and private configurations | The standalone CLI accepts one console client per run; compressed NVRAM configurations are reported as unsupported |
 | Devices | SCN2681 console/aux with IRQs, EEPROM, FPGA, DS1620/voltage inputs, Intel bootflash, GT64120 PCI routing and two empty CL-PD6729 sockets | PCMCIA cards, DMA, network cards and packet delivery remain |
 | Time | CP0 Count/Compare, wired-OR device IRQ routing and eligible interrupt delivery at block boundaries | Virtual instruction-based timing; deterministic event scheduling remains |
 
@@ -282,14 +286,17 @@ support reconnecting clients.
 
 The C ABI and the Go package expose the same small surface. A machine handle
 owns one emulated router on a native worker thread; the core never calls back
-into the embedder. Create a C7200 from one configuration value, then start,
-pause, resume, stop, read its state and failure reason, and close it:
+into the embedder. Create a router from one configuration value, then start,
+pause, resume, stop, read its state, failure reason and saved configuration,
+and close it:
 
 ```go
-machine, err := dynamips.NewC7200(dynamips.C7200{
-	Image:         "/path/to/c7200-ios.zip",
-	ConsoleSocket: "/run/router1/console.sock",
-	RAMMegabytes:  256,
+machine, err := dynamips.New(dynamips.Config{
+	Platform:       dynamips.C7200,
+	Image:          "/path/to/c7200-ios.zip",
+	StateDirectory: "/var/lib/router1",
+	ConsolePort:    2001,
+	StartupConfig:  []byte("hostname R1\nend\n"),
 })
 if err != nil {
 	return err
@@ -301,19 +308,25 @@ if err := machine.Start(); err != nil {
 ```
 
 Zero values select defaults: the built-in ROM, 256 MiB RAM and configuration
-register 0x2102. The console is a raw byte stream on a Unix socket; clients may
-attach and detach at any time and output is discarded while none is attached.
-`Start` cold-boots a stopped, halted or failed machine. Guest and console
-failures move the machine to `Failed` with a reason instead of being hidden.
-Errors are `errs.Operation` values categorized by `errs.ErrSetup`,
-`ErrInvalidState`, `ErrInvalidArgument`, `ErrOutOfMemory`, `ErrSystem` and
-`ErrClosed`. C callers use `dyn_c7200_create`, `dyn_machine_*` and
-`dyn_machine_destroy`; see the header for the contract.
+register 0x2102. The console is either a raw byte stream on a Unix socket or a
+Telnet server on a TCP port; clients may attach and detach at any time and
+output is discarded while none is attached. A state directory holds the native
+`nvram` (IOS NVRAM filesystem) and `bootflash` files, so `write memory` survives
+restarts and new machines; without one they live in memory. A startup or
+private configuration given at creation replaces the stored one, and
+`ReadConfig` returns both from a stopped machine. `Start` cold-boots a
+stopped, halted or failed machine. Guest and console failures move the machine
+to `Failed` with a reason instead of being hidden. Errors are `errs.Operation`
+values categorized by `errs.ErrSetup`, `ErrInvalidState`, `ErrInvalidArgument`,
+`ErrUnsupported`, `ErrOutOfMemory`, `ErrSystem` and `ErrClosed`. C callers use
+`dyn_machine_create`, `dyn_machine_*`, `dyn_machine_read_config`, `dyn_free`
+and `dyn_machine_destroy`; see the header for the contract.
 
-The API grows only with implemented hardware. Port adapters, NIOs, NVRAM and
-bootflash persistence, startup-config injection and a TCP console are not yet
-part of it; creating a machine with them is not possible rather than silently
-ignored.
+The configuration already names every platform, chassis, card and UDP link
+the Tethux provider needs. The API grows only with implemented hardware:
+creating a machine with a platform, chassis, card, link or MAC address the
+core does not model yet fails with `ErrUnsupported` rather than being ignored.
+Today that accepts the C7200 NPE-400 on a VXR midplane.
 
 `mise run build:native` installs `libdynamips-native.a`, its static AsmJit,
 minizip and zlib archives, the header and `pkgconfig/dynamips-native.pc` into
