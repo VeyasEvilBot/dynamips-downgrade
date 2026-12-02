@@ -66,7 +66,9 @@ With `10.77.0.1/24` and `10.77.0.2/24` on the slot 1 interfaces, IOS
 reports five of five replies after ARP resolution and both sets of interface
 counters advance. The check stops both emulators and verifies console socket
 cleanup. Erased, unformatted bootflash still produces a filesystem warning at
-startup. Cisco images are distributed separately.
+startup. Linked cold starts still have a boot-time gap. The IOS image used
+a longer configuration path when its Ethernet line protocols came up.
+Cisco images are distributed separately.
 
 The standalone boot runner also supports C3600 chassis selection for the
 3620, 3640 and 3660. These models expose the chassis EEPROM and FPGA,

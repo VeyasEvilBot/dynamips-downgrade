@@ -74,7 +74,8 @@ class Router:
     def boot(self):
         started = time.monotonic()
         self.connect()
-        result = self.expect(r"\[yes/no\]:|Press RETURN to get started|^Router>")
+        result = self.expect(r"\[yes/no\]:|Press RETURN to get started|^Router>",
+                             seconds=300)
         if "[yes/no]" in result:
             self.send("no")
             result = self.expect(r"Press RETURN to get started|^Router>")
