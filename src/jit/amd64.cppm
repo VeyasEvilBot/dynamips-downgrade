@@ -1843,7 +1843,8 @@ public:
             }
             continue;
           }
-          if (node.op == ir::opcode::add_checked32) {
+          if (node.op == ir::opcode::add_checked32 ||
+              node.op == ir::opcode::subtract_checked32) {
             uses_cop0 = true;
             const let left = operand(node.data.inputs.left);
             const let right = operand(node.data.inputs.right);
@@ -1856,7 +1857,10 @@ public:
               return failure(errors.code, i);
             if (const let status = output.mov(result.r32(), left->r32()))
               return failure(status, i);
-            if (const let status = output.add(result.r32(), right->r32()))
+            if (const let status =
+                    node.op == ir::opcode::add_checked32
+                        ? output.add(result.r32(), right->r32())
+                        : output.sub(result.r32(), right->r32()))
               return failure(status, i);
             if (const let status = output.jno(normal))
               return failure(status, i);
@@ -1906,11 +1910,23 @@ public:
             continue;
           }
           if (node.op == ir::opcode::syscall ||
-              node.op == ir::opcode::breakpoint) {
+              node.op == ir::opcode::breakpoint ||
+              node.op == ir::opcode::trap_equal) {
             uses_cop0 = true;
             const let vector = output.newUInt64();
+            const let normal = output.newLabel();
             if (errors.code)
               return failure(errors.code, i);
+            if (node.op == ir::opcode::trap_equal) {
+              const let left = operand(node.data.inputs.left);
+              const let right = operand(node.data.inputs.right);
+              if (!left || !right)
+                return failure(!left ? left.error() : right.error(), i);
+              if (const let status = output.cmp(*left, *right))
+                return failure(status, i);
+              if (const let status = output.jne(normal))
+                return failure(status, i);
+            }
             const let branch = block.branch_pc();
             const bool delay_slot =
                 branch && block.source_pc(node) == *branch + 4;
@@ -1927,10 +1943,14 @@ public:
             call->setArg(0, context);
             call->setArg(1, asmjit::Imm{pc});
             call->setArg(2, asmjit::Imm{delay_slot ? 1 : 0});
-            call->setArg(
-                3, asmjit::Imm{node.op == ir::opcode::breakpoint ? 9u : 8u});
+            call->setArg(3, asmjit::Imm{node.op == ir::opcode::breakpoint ? 9u
+                                        : node.op == ir::opcode::syscall
+                                            ? 8u
+                                            : 13u});
             call->setRet(0, vector);
             if (const let status = finish(vector))
+              return failure(status, i);
+            if (const let status = output.bind(normal))
               return failure(status, i);
             continue;
           }
@@ -2067,6 +2087,22 @@ public:
               status = output.movsxd(result, result.r32());
             break;
           }
+          case ir::opcode::shift_left64_variable:
+          case ir::opcode::shift_right64_variable:
+          case ir::opcode::shift_right_arithmetic64_variable: {
+            const let input = operand(node.data.inputs.left);
+            const let count = operand(node.data.inputs.right);
+            if (!input || !count)
+              return failure(!input ? input.error() : count.error(), i);
+            status = output.mov(result, *input);
+            if (!status)
+              status = node.op == ir::opcode::shift_left64_variable
+                           ? output.shl(result, count->r8())
+                       : node.op == ir::opcode::shift_right64_variable
+                           ? output.shr(result, count->r8())
+                           : output.sar(result, count->r8());
+            break;
+          }
           case ir::opcode::shift_left64:
           case ir::opcode::shift_right64:
           case ir::opcode::shift_right_arithmetic64: {
@@ -2183,6 +2219,8 @@ public:
           case ir::opcode::read_hilo:
           case ir::opcode::write_hilo:
           case ir::opcode::add_checked32:
+          case ir::opcode::subtract_checked32:
+          case ir::opcode::trap_equal:
           case ir::opcode::tlb_operation:
           case ir::opcode::memory_barrier:
           case ir::opcode::cache_index:

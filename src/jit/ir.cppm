@@ -59,12 +59,17 @@ enum class opcode : std::uint8_t {
   shift_left64,
   shift_right64,
   shift_right_arithmetic64,
+  shift_left64_variable,
+  shift_right64_variable,
+  shift_right_arithmetic64_variable,
   sign_extend32,
   unsigned_less,
   signed_less,
   add_wrap,
   subtract_wrap,
   add_checked32,
+  subtract_checked32,
+  trap_equal,
   bit_and,
   bit_or,
   bit_xor,
@@ -109,6 +114,9 @@ constexpr fn is_pure(opcode op) noexcept -> bool {
   case opcode::shift_left64:
   case opcode::shift_right64:
   case opcode::shift_right_arithmetic64:
+  case opcode::shift_left64_variable:
+  case opcode::shift_right64_variable:
+  case opcode::shift_right_arithmetic64_variable:
   case opcode::shift_right_arithmetic32:
   case opcode::shift_left32_variable:
   case opcode::shift_right32_variable:
@@ -135,7 +143,8 @@ constexpr fn produces_value(opcode op) noexcept -> bool {
          op != opcode::multiply32 && op != opcode::divide_signed32 &&
          op != opcode::divide_unsigned32 && op != opcode::exception_return &&
          op != opcode::write_hilo && op != opcode::syscall &&
-         op != opcode::breakpoint && op != opcode::write_cop1_64 &&
+         op != opcode::breakpoint && op != opcode::trap_equal &&
+         op != opcode::write_cop1_64 &&
          op != opcode::write_cop0_64 && op != opcode::write_cop0 &&
          op != opcode::write_state && op != opcode::store16 &&
          op != opcode::store8 && op != opcode::store64_left &&
@@ -148,6 +157,9 @@ enum class binary_kind : std::uint8_t {
   shift_left32_variable,
   shift_right32_variable,
   shift_right_arithmetic32_variable,
+  shift_left64_variable,
+  shift_right64_variable,
+  shift_right_arithmetic64_variable,
   unsigned_less,
   signed_less,
   add_wrap,
@@ -361,6 +373,26 @@ struct node {
             width::bits64};
   }
 
+  static constexpr fn subtract_checked32(value_id left, value_id right,
+                                          std::uint32_t source) noexcept
+      -> node {
+    return {{.inputs = {left, right}},
+            source,
+            {},
+            opcode::subtract_checked32,
+            width::bits64};
+  }
+
+  // Raises a trap exception when both operands are equal (TEQ, TEQI).
+  static constexpr fn trap_equal(value_id left, value_id right,
+                                  std::uint32_t source) noexcept -> node {
+    return {{.inputs = {left, right}},
+            source,
+            {},
+            opcode::trap_equal,
+            width::bits64};
+  }
+
   static constexpr fn binary(binary_kind kind, value_id left, value_id right,
                               std::uint32_t source,
                               width type = width::bits64) noexcept -> node {
@@ -370,6 +402,12 @@ struct node {
                        ? opcode::shift_right32_variable
                    : kind == binary_kind::shift_right_arithmetic32_variable
                        ? opcode::shift_right_arithmetic32_variable
+                   : kind == binary_kind::shift_left64_variable
+                       ? opcode::shift_left64_variable
+                   : kind == binary_kind::shift_right64_variable
+                       ? opcode::shift_right64_variable
+                   : kind == binary_kind::shift_right_arithmetic64_variable
+                       ? opcode::shift_right_arithmetic64_variable
                    : kind == binary_kind::unsigned_less ? opcode::unsigned_less
                    : kind == binary_kind::signed_less   ? opcode::signed_less
                    : kind == binary_kind::subtract_wrap ? opcode::subtract_wrap
@@ -928,6 +966,11 @@ private:
     case opcode::divide_signed32:
     case opcode::divide_unsigned32:
     case opcode::add_checked32:
+    case opcode::subtract_checked32:
+    case opcode::trap_equal:
+    case opcode::shift_left64_variable:
+    case opcode::shift_right64_variable:
+    case opcode::shift_right_arithmetic64_variable:
     case opcode::unsigned_less:
     case opcode::signed_less:
       if (current.type != width::bits64)
@@ -1186,9 +1229,27 @@ private:
             current.data.inputs.left.index, current.data.inputs.right.index);
         break;
       case opcode::add_checked32:
-        out = std::format_to(out, "  %v{} = add.i32.checked.sext %v{}, %v{}", i,
+      case opcode::subtract_checked32:
+        out = std::format_to(out, "  %v{} = {}.i32.checked.sext %v{}, %v{}", i,
+                             current.op == opcode::add_checked32 ? "add"
+                                                                 : "sub",
                              current.data.inputs.left.index,
                              current.data.inputs.right.index);
+        break;
+      case opcode::trap_equal:
+        out = std::format_to(out, "  raise.trap.eq %v{}, %v{}",
+                             current.data.inputs.left.index,
+                             current.data.inputs.right.index);
+        break;
+      case opcode::shift_left64_variable:
+      case opcode::shift_right64_variable:
+      case opcode::shift_right_arithmetic64_variable:
+        out = std::format_to(
+            out, "  %v{} = {} i64 %v{}, %v{}", i,
+            current.op == opcode::shift_left64_variable    ? "shl"
+            : current.op == opcode::shift_right64_variable ? "lshr"
+                                                           : "ashr",
+            current.data.inputs.left.index, current.data.inputs.right.index);
         break;
       case opcode::subtract_wrap:
       case opcode::add_wrap:
@@ -1359,6 +1420,25 @@ private:
         current = node::constant(static_cast<std::uint64_t>(std::int64_t{
                                      std::bit_cast<std::int32_t>(word)}),
                                  current.source_index);
+        folded++;
+      }
+      continue;
+    }
+    if (current.op == opcode::shift_left64_variable ||
+        current.op == opcode::shift_right64_variable ||
+        current.op == opcode::shift_right_arithmetic64_variable) {
+      const let &input = value.nodes()[current.data.inputs.left.index];
+      const let &count = value.nodes()[current.data.inputs.right.index];
+      if (input.op == opcode::constant && count.op == opcode::constant) {
+        const let bits = input.data.immediate;
+        const let amount = count.data.immediate & 63;
+        current = node::constant(
+            current.op == opcode::shift_left64_variable ? bits << amount
+            : current.op == opcode::shift_right64_variable
+                ? bits >> amount
+                : std::bit_cast<std::uint64_t>(
+                      std::bit_cast<std::int64_t>(bits) >> amount),
+            current.source_index);
         folded++;
       }
       continue;

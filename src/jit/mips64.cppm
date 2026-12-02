@@ -335,13 +335,23 @@ struct error {
         opcode == 0 &&
         (function == 0x38 || function == 0x3a || function == 0x3b ||
          function == 0x3c || function == 0x3e || function == 0x3f);
+    const bool double_variable_shift =
+        opcode == 0 && (function == 0x14 || function == 0x16 || function == 0x17);
+    // TEQ keeps a 10-bit code in the rd and shift fields.
+    const bool trap = (opcode == 0 && function == 0x34) ||
+                      (opcode == 1 && rt == 0x0c);
     const bool nor = opcode == 0 && function == 0x27;
+    const bool add = opcode == 0 && function == 0x20;
+    const bool sub = opcode == 0 && function == 0x22;
     const bool subu = opcode == 0 && function == 0x23;
+    const bool dsubu = opcode == 0 && function == 0x2f;
     const bool slt = opcode == 0 && function == 0x2a;
     const bool sltu = opcode == 0 && function == 0x2b;
     const bool addu = opcode == 0 && function == 0x21;
     const bool dmfc1 = opcode == 0x11 && rs == 1;
     const bool dmtc1 = opcode == 0x11 && rs == 5;
+    const bool mfc1 = opcode == 0x11 && rs == 0;
+    const bool mtc1 = opcode == 0x11 && rs == 4;
     const bool mfc0 = opcode == 0x10 && (rs == 0 || rs == 1);
     const bool mtc0 = opcode == 0x10 && (rs == 4 || rs == 5);
     const bool lui = opcode == 0x0f;
@@ -375,14 +385,16 @@ struct error {
         !mtc0 && !mfc0 && !dmfc1 && !dmtc1 && !word_shift && !double_shift &&
         !software_trap && !sync && !tlb_operation && !eret && !cache &&
         !hilo_read && !hilo_write && !addu && !subu && !slt && !sltu &&
-        !variable_shift && !nor && !hilo_arithmetic &&
+        !variable_shift && !nor && !hilo_arithmetic && !double_variable_shift &&
+        !trap && !add && !sub && !dsubu && !mfc1 && !mtc1 &&
         !(opcode == 0 && (function == 0x24 || function == 0x25 ||
                           function == 0x26 || function == 0x2d)))
       return std::unexpected(error{error_code::unsupported_instruction, i});
     if (!immediate && !memory_access && !branch && !jump && !indirect &&
         !mtc0 && !mfc0 && !dmfc1 && !dmtc1 && !word_shift && !double_shift &&
         !software_trap && !sync && !tlb_operation && !eret && !cache &&
-        !hilo_read && !hilo_write && ((bits >> 6) & 31) != 0)
+        !hilo_read && !hilo_write && !trap && !mfc1 && !mtc1 &&
+        ((bits >> 6) & 31) != 0)
       return std::unexpected(error{error_code::invalid_encoding, i});
     if ((hilo_read && (rs != 0 || rt != 0 || ((bits >> 6) & 31) != 0)) ||
         (hilo_write && (rt != 0 || rd != 0 || ((bits >> 6) & 31) != 0)))
@@ -395,7 +407,7 @@ struct error {
       return std::unexpected(error{error_code::invalid_encoding, i});
     if ((word_shift || double_shift) && rs != 0)
       return std::unexpected(error{error_code::invalid_encoding, i});
-    if ((dmfc1 || dmtc1) && (bits & 0x7ff) != 0)
+    if ((dmfc1 || dmtc1 || mfc1 || mtc1) && (bits & 0x7ff) != 0)
       return std::unexpected(error{error_code::invalid_encoding, i});
     if ((mtc0 || mfc0) &&
         ((bits & 0x7ff) != 0 ||
@@ -413,10 +425,11 @@ struct error {
     if (lui && rs != 0)
       return std::unexpected(error{error_code::invalid_encoding, i});
     const let destination =
-        dmfc1 || mfc0 || immediate || memory_access ? rt : rd;
+        dmfc1 || mfc1 || mfc0 || immediate || memory_access ? rt : rd;
     if (destination == 0 && !memory_access && !branch && !jump && !indirect &&
-        !mtc0 && !dmtc1 && !software_trap && !sync && !tlb_operation && !eret &&
-        !cache && !hilo_write && !addi && !hilo_arithmetic)
+        !mtc0 && !dmtc1 && !mtc1 && !software_trap && !sync &&
+        !tlb_operation && !eret && !cache && !hilo_write && !addi && !add &&
+        !sub && !trap && !hilo_arithmetic)
       continue;
     const let source = static_cast<std::uint32_t>(i);
     const let failed = [&](ir::error failure) {
@@ -552,6 +565,71 @@ struct error {
             !written)
           return failed(written.error());
       }
+      continue;
+    }
+    if (trap) {
+      const let left = read(rs);
+      const let right =
+          opcode == 1 ? result.append(ir::node::constant(
+                            static_cast<std::uint64_t>(std::int64_t{
+                                static_cast<std::int16_t>(bits & 0xffff)}),
+                            source))
+                      : read(rt);
+      if (!left || !right)
+        return failed(!left ? left.error() : right.error());
+      if (let raised =
+              result.append(ir::node::trap_equal(*left, *right, source));
+          !raised)
+        return failed(raised.error());
+      continue;
+    }
+    if (double_variable_shift) {
+      const let input = read(rt);
+      const let count = read(rs);
+      if (!input || !count)
+        return failed(!input ? input.error() : count.error());
+      const let operation =
+          function == 0x14   ? ir::binary_kind::shift_left64_variable
+          : function == 0x16 ? ir::binary_kind::shift_right64_variable
+                             : ir::binary_kind::shift_right_arithmetic64_variable;
+      const let value =
+          result.append(ir::node::binary(operation, *input, *count, source));
+      if (!value)
+        return failed(value.error());
+      if (let written = result.append(ir::node::write({rd}, *value, source));
+          !written)
+        return failed(written.error());
+      registers[rd] = *value;
+      continue;
+    }
+    if (mfc1) {
+      const let raw = result.append(ir::node::read_cop1_64({rd}, source));
+      if (!raw)
+        return failed(raw.error());
+      const let value = result.append(ir::node::sign_extend32(*raw, source));
+      if (!value)
+        return failed(value.error());
+      if (let written = result.append(ir::node::write({rt}, *value, source));
+          !written)
+        return failed(written.error());
+      registers[rt] = *value;
+      continue;
+    }
+    if (mtc1) {
+      const let input = read(rt);
+      if (!input)
+        return failed(input.error());
+      const let mask = result.append(ir::node::constant(UINT32_MAX, source));
+      if (!mask)
+        return failed(mask.error());
+      const let value = result.append(
+          ir::node::binary(ir::binary_kind::bit_and, *input, *mask, source));
+      if (!value)
+        return failed(value.error());
+      if (let written =
+              result.append(ir::node::write_cop1_64({rd}, *value, source));
+          !written)
+        return failed(written.error());
       continue;
     }
     if (variable_shift) {
@@ -816,7 +894,7 @@ struct error {
                   : read(rt);
     if (!right)
       return failed(right.error());
-    const let operation = subu                ? ir::binary_kind::subtract_wrap
+    const let operation = (subu || dsubu)     ? ir::binary_kind::subtract_wrap
                           : (sltiu || sltu)   ? ir::binary_kind::unsigned_less
                           : (slti || slt)     ? ir::binary_kind::signed_less
                           : opcode == 0x0e    ? ir::binary_kind::bit_xor
@@ -828,8 +906,9 @@ struct error {
                           : function == 0x26          ? ir::binary_kind::bit_xor
                                              : ir::binary_kind::add_wrap;
     let value = result.append(
-        addi ? ir::node::add_checked32(*left, *right, source)
-             : ir::node::binary(operation, *left, *right, source));
+        (addi || add) ? ir::node::add_checked32(*left, *right, source)
+        : sub         ? ir::node::subtract_checked32(*left, *right, source)
+                      : ir::node::binary(operation, *left, *right, source));
     if (!value)
       return failed(value.error());
     if (nor) {
@@ -841,7 +920,7 @@ struct error {
       if (!value)
         return failed(value.error());
     }
-    if (addi && destination == 0)
+    if ((addi || add || sub) && destination == 0)
       continue;
     if (addiu || addu || subu) {
       value = result.append(ir::node::sign_extend32(*value, source));

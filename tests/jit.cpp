@@ -2440,6 +2440,118 @@ fn performance_control() -> void {
   }
 }
 
+// Instructions IOS 15 executes beyond the original subset.
+fn ios15_instructions() -> void {
+  namespace mem = jit::memory;
+  let compiler = amd64::compiler::create();
+  require(compiler.has_value(), "create IOS 15 instruction compiler");
+  require(!ir::is_pure(ir::opcode::trap_equal) &&
+              !ir::produces_value(ir::opcode::trap_equal) &&
+              ir::is_pure(ir::opcode::shift_right_arithmetic64_variable),
+          "traps are value-less barriers and 64-bit variable shifts are pure");
+  constexpr std::uint64_t pc = 0xffffffff80001000ULL;
+  struct exchange {
+    std::uint64_t r1;
+    std::uint64_t r2;
+  };
+  const let run = [&](mips::instruction_word word, exchange input,
+                      bool optimized, std::array<std::uint64_t, 32> &state,
+                      mips::cop0_state &cop0, mips::cop1_state &cop1) {
+    alignas(std::max_align_t) std::array<std::byte, 32 * 1024> storage;
+    std::pmr::monotonic_buffer_resource arena{
+        storage.data(), storage.size(), std::pmr::null_memory_resource()};
+    const std::array words{word, mips::instruction_word{0x34040007u}};
+    let block = mips::translate(words, {pc}, arena);
+    require(block.has_value(), "translate IOS 15 instruction");
+    if (optimized)
+      require(ir::optimize(*block, ir::fold_constants, ir::simplify_identities)
+                  .has_value(),
+              "optimize IOS 15 instruction");
+    let native = compiler->compile(*block, arena);
+    require(native.has_value(), "compile IOS 15 instruction");
+    std::array<std::byte, mem::page_size> ram{};
+    let memory = mem::address_space::create(ram, 0);
+    require(memory.has_value(), "create IOS 15 instruction memory");
+    state = {};
+    state[1] = input.r1;
+    state[2] = input.r2;
+    state[3] = 0x5a5a;
+    cop0 = {};
+    cop0.registers[12] = 0;
+    mips::hilo_state hilo;
+    const let result =
+        native->execute(state, **memory, &cop0, &hilo, &cop1);
+    require(result.has_value(), "execute IOS 15 instruction");
+    return *result;
+  };
+  for (const bool optimized : {false, true}) {
+    std::array<std::uint64_t, 32> state{};
+    mips::cop0_state cop0;
+    mips::cop1_state cop1;
+    const let trapped = [&](const auto &result, unsigned code) {
+      return result.reason == amd64::exit_reason::guest_exception &&
+             result.next_pc == 0xffffffff80000180ULL &&
+             (cop0.registers[13] & 0x7c) == code * 4 &&
+             cop0.registers[14] == pc && state[3] == 0x5a5a && state[4] == 0;
+    };
+    const let completed = [&](const auto &result) {
+      return result.reason == amd64::exit_reason::completed &&
+             result.next_pc == pc + 8 && state[4] == 7;
+    };
+    // TEQ r1, r2 and TEQI r1, 7 trap with exception 13 only when equal.
+    require(trapped(run({0x00220034u}, {9, 9}, optimized, state, cop0, cop1),
+                    13) &&
+                completed(
+                    run({0x00220034u}, {9, 8}, optimized, state, cop0, cop1)),
+            "TEQ traps on equal registers and falls through otherwise");
+    require(trapped(run({0x042c0007u}, {7, 0}, optimized, state, cop0, cop1),
+                    13) &&
+                completed(run({0x042c0007u}, {UINT64_MAX - 6, 0}, optimized,
+                              state, cop0, cop1)),
+            "TEQI compares against its sign-extended immediate");
+    // ADD and SUB raise overflow (12) and leave rd unchanged.
+    require(trapped(run({0x00221820u}, {0x7fffffff, 1}, optimized, state, cop0,
+                        cop1),
+                    12) &&
+                completed(run({0x00221820u}, {0xfffffffffffffffeULL, 1},
+                              optimized, state, cop0, cop1)) &&
+                state[3] == UINT64_MAX,
+            "ADD traps on signed overflow and sign-extends its result");
+    require(trapped(run({0x00221822u}, {0xffffffff80000000ULL, 1}, optimized,
+                        state, cop0, cop1),
+                    12) &&
+                completed(
+                    run({0x00221822u}, {5, 7}, optimized, state, cop0, cop1)) &&
+                state[3] == UINT64_MAX - 1,
+            "SUB traps on signed overflow and sign-extends its result");
+    require(completed(run({0x0022182fu}, {0x100000000ULL, 1}, optimized, state,
+                          cop0, cop1)) &&
+                state[3] == 0xffffffffULL,
+            "DSUBU subtracts all 64 bits without sign extension");
+    require(completed(run({0x00221814u}, {104, 3}, optimized, state, cop0,
+                          cop1)) &&
+                state[3] == 3ULL << 40,
+            "DSLLV uses the low six bits of rs");
+    require(completed(run({0x00221816u}, {63, 0x8000000000000000ULL},
+                          optimized, state, cop0, cop1)) &&
+                state[3] == 1,
+            "DSRLV shifts in zeroes");
+    require(completed(run({0x00221817u}, {4, 0x8000000000000000ULL}, optimized,
+                          state, cop0, cop1)) &&
+                state[3] == 0xf800000000000000ULL,
+            "DSRAV shifts in the sign bit");
+    cop1.registers[5] = 0x123456789abcdef0ULL;
+    require(completed(run({0x44822800u}, {0, 0xffffffff80000001ULL}, optimized,
+                          state, cop0, cop1)) &&
+                cop1.registers[5] == 0x80000001ULL,
+            "MTC1 writes the zero-extended low word");
+    require(completed(run({0x44032800u}, {0, 0}, optimized, state, cop0,
+                          cop1)) &&
+                state[3] == 0xffffffff80000001ULL,
+            "MFC1 sign-extends the low word");
+  }
+}
+
 fn breakpoint_exceptions() -> void {
   namespace mem = jit::memory;
   constexpr let rwx =
@@ -3634,6 +3746,7 @@ fn main(int argc, char **argv) -> int {
   exception_return();
   syscall_exceptions();
   breakpoint_exceptions();
+  ios15_instructions();
   conflicting_code_blocks();
   trace_branch_limits();
   host_code_mutations();
