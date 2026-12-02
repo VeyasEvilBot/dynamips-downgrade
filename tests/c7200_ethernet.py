@@ -15,21 +15,22 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 class Router:
-    def __init__(self, number, binary, image, ports, directory):
+    def __init__(self, number, binary, image, cards, directory):
         self.socket = socket.socket(socket.AF_UNIX)
         self.socket.settimeout(1)
         self.name = f"R{number}"
+        self.interfaces = [f"FastEthernet{slot}/0" for slot, _, _ in cards]
         self.output = ""
         self.log = open(directory / f"{self.name}.log", "w")
         self.err = open(directory / f"{self.name}.err", "w")
         self.path = str(directory / f"{self.name}.sock")
         command = [
             binary, "--ios", image, "--ram", "512", "--console", self.path,
-            "--card", "0", "C7200-IO-FE", "--card", "1", "PA-FE-TX",
         ]
-        for slot, link in enumerate((ports[:2], ports[2:])):
+        for slot, model, link in cards:
             local, remote = link[number - 1], link[2 - number]
-            command.extend(("--udp", str(slot), str(local), "127.0.0.1",
+            command.extend(("--card", str(slot), model,
+                            "--udp", str(slot), str(local), "127.0.0.1",
                             str(remote)))
         self.process = subprocess.Popen(command, stdout=self.err, stderr=self.err)
 
@@ -71,11 +72,11 @@ class Router:
         self.send(line)
         return self.expect(pattern)
 
-    def boot(self):
+    def boot(self, timeout):
         started = time.monotonic()
         self.connect()
         result = self.expect(r"\[yes/no\]:|Press RETURN to get started|^Router>",
-                             seconds=300)
+                             seconds=timeout)
         if "[yes/no]" in result:
             self.send("no")
             result = self.expect(r"Press RETURN to get started|^Router>")
@@ -89,15 +90,20 @@ class Router:
         result = self.command("show version")
         print(result, flush=True)
         assert "491520K/32768K bytes of memory" in result
-        assert "2 FastEthernet interfaces" in result
+        assert f"{len(self.interfaces)} FastEthernet interface" in result
 
     def configure(self, address):
         assert "% Invalid" not in self.command("configure terminal")
-        for line in (f"hostname {self.name}", "interface FastEthernet0/0", "no shutdown",
-                     "interface FastEthernet1/0", f"ip address {address} 255.255.255.0",
-                     "no shutdown", "end"):
+        lines = [f"hostname {self.name}"]
+        for interface in self.interfaces:
+            lines.append(f"interface {interface}")
+            if interface == "FastEthernet1/0":
+                lines.append(f"ip address {address} 255.255.255.0")
+            lines.append("no shutdown")
+        lines.append("end")
+        for line in lines:
             assert "% Invalid" not in self.command(line), line
-        for interface in ("FastEthernet0/0", "FastEthernet1/0"):
+        for interface in self.interfaces:
             end = time.monotonic() + 15
             while time.monotonic() < end:
                 result = self.command(f"show interfaces {interface}")
@@ -126,6 +132,10 @@ def counters(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--pa-only", action="store_true",
+                        help="install only the slot 1 port adapter")
+    parser.add_argument("--boot-timeout", type=float, default=300,
+                        help="seconds to wait for IOS to reach the setup prompt")
     args = parser.parse_args()
     image = os.environ.get("DYNAMIPS_IOS_IMAGE")
     if not image:
@@ -133,7 +143,9 @@ def main():
     binary = str(args.binary.resolve())
     directory = Path(tempfile.mkdtemp(prefix="c7200-ping-", dir="/tmp"))
     print("Logs in", directory, flush=True)
-    reservation = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(4)]
+    slots = [(1, "PA-FE-TX")] if args.pa_only else [(0, "C7200-IO-FE"), (1, "PA-FE-TX")]
+    reservation = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                   for _ in range(2 * len(slots))]
     try:
         for port in reservation:
             port.bind(("127.0.0.1", 0))
@@ -141,13 +153,15 @@ def main():
     finally:
         for port in reservation:
             port.close()
+    cards = [(slot, model, ports[2 * i:2 * i + 2])
+             for i, (slot, model) in enumerate(slots)]
 
     routers = []
     try:
         for number in (1, 2):
-            routers.append(Router(number, binary, image, ports, directory))
+            routers.append(Router(number, binary, image, cards, directory))
         with ThreadPoolExecutor(2) as pool:
-            for future in [pool.submit(router.boot) for router in routers]:
+            for future in [pool.submit(router.boot, args.boot_timeout) for router in routers]:
                 future.result()
             for future in [pool.submit(router.configure, f"10.77.0.{i + 1}")
                            for i, router in enumerate(routers)]:

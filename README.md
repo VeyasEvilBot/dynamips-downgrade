@@ -64,9 +64,10 @@ C7200-IO-FE in slot 0 and a PA-FE-TX in slot 1. Both guests report
 `491520K/32768K bytes of memory` and bring up both FastEthernet interfaces.
 With `10.77.0.1/24` and `10.77.0.2/24` on the slot 1 interfaces, IOS
 reports five of five replies after ARP resolution and both sets of interface
-counters advance. The check stops both emulators and verifies console socket
-cleanup. Erased, unformatted bootflash still produces a filesystem warning at
-startup. Linked cold starts still have a boot-time gap. The IOS image used
+counters advance. The slot 1 link also passes with slot 0 empty. The check
+stops both emulators and verifies console socket cleanup. Erased, unformatted
+bootflash still produces a filesystem warning at startup. Linked cold starts
+still have a boot-time gap. The IOS image used
 a longer configuration path when its Ethernet line protocols came up.
 Cisco images are distributed separately.
 
@@ -183,6 +184,7 @@ and `--udp SLOT LOCAL_PORT REMOTE_HOST REMOTE_PORT`. Configure a C7200-IO-FE
 in slot 0 or a PA-FE-TX in slots 1–6. Each card exposes port 0. For a
 two-router IOS check, build `c7200-boot`, set `DYNAMIPS_IOS_IMAGE` to a
 local 12.4(24)T5 image and run `python3 tests/c7200_ethernet.py /path/to/c7200-boot`.
+Pass `--pa-only` to run the check with just the UDP link on slot 1.
 `jit-playground` is a development fixture. The legacy `dynamips` executable
 retains its existing behavior.
 
