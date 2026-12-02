@@ -76,6 +76,15 @@ struct cop0_state {
       registers[13] |= 1u << 15;
   }
 
+  // Status and EntryHi inputs of address translation besides the TLB entries:
+  // effective privilege, ERL, KX/SX/UX and the ASID. Cached translations stay
+  // valid while this key and the TLB are unchanged.
+  [[nodiscard]] inline fn translation_mode() const noexcept -> std::uint64_t {
+    const let status = registers[12];
+    const let privilege = status & 6 ? 0u : (status >> 3) & 3;
+    return privilege | (status & 0xe4) | (registers[10] & 255) << 8;
+  }
+
   inline fn interrupt_pending() const noexcept -> bool {
     return (registers[12] & 7) == 1 &&
            (registers[12] & registers[13] & 0xff00) != 0;

@@ -111,6 +111,24 @@ fn exception_entry() -> void {
       }
     }
   }
+  for (const bool user : {false, true}) {
+    cpu::state state{};
+    state.cop0.registers[12] = user ? 0x10u : 0u;
+    require((*memory)->load_linked<std::uint32_t>({0x1000}).has_value(),
+            "reserve before a mode check");
+    const let generation = (*memory)->mapping_generation();
+    const let issue = traps::from_memory(
+        {{0x1234}, mem::fault_reason::address_error, mem::access_kind::read,
+         mem::access_size::word},
+        0x8000);
+    require(issue.has_value(), "classify a mode check");
+    traps::enter(state, **memory, *issue);
+    require(((*memory)->mapping_generation() != generation) == user,
+            "only an exception that changes translation inputs flushes "
+            "cached translations");
+    require((*memory)->store_conditional<std::uint32_t>({0x1000}, 9) == false,
+            "a mode-preserving exception still clears the reservation");
+  }
   for (const let reason :
        {mem::fault_reason::tlb_invalid, mem::fault_reason::tlb_modified,
         mem::fault_reason::address_error}) {

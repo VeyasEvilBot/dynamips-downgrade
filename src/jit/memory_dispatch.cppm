@@ -105,8 +105,12 @@ public:
         return result;
       }
       if (state.cop0.interrupt_pending()) {
-        memory_.invalidate();
+        const let mode = state.cop0.translation_mode();
         state.pc = state.cop0.exception(0, state.pc, false);
+        if (state.cop0.translation_mode() != mode)
+          memory_.invalidate();
+        else
+          memory_.clear_reservation();
       }
       if (state.pc.value % 4) {
         const let issue =

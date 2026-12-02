@@ -72,13 +72,14 @@ fn enter(mips64::state &state, memory::address_space &memory,
     registers[10] =
         (registers[10] & 255) | (issue.bad_vaddr & 0xc00000ffffffe000ULL);
   }
-  if (!(status & 2))
-    memory.invalidate();
-  else
-    memory.clear_reservation();
+  const let mode = state.cop0.translation_mode();
   state.pc =
       state.cop0.exception(issue.code, {issue.branch_pc.value_or(issue.pc)},
                            issue.branch_pc.has_value());
+  if (state.cop0.translation_mode() != mode)
+    memory.invalidate();
+  else
+    memory.clear_reservation();
   if (refill) {
     const std::uint64_t base =
         status & (1u << 22) ? 0xffffffffbfc00200ULL : 0xffffffff80000000ULL;

@@ -535,29 +535,40 @@ private:
     context->hilo->divide_signed32(left, right);
   }
 
+  static fn enter_exception(execution_context *context, std::uint32_t code,
+                             std::uint64_t pc, std::uint32_t delay_slot) noexcept
+      -> std::uint64_t {
+    const let mode = context->cop0->translation_mode();
+    const let target = context->cop0->exception(code, {pc}, delay_slot != 0);
+    if (context->cop0->translation_mode() != mode)
+      context->memory->invalidate();
+    else
+      context->memory->clear_reservation();
+    return target.value;
+  }
+
   static fn exception_return(execution_context *context) noexcept
       -> std::uint64_t {
-    context->memory->invalidate();
-    return context->cop0->exception_return().value;
+    const let mode = context->cop0->translation_mode();
+    const let target = context->cop0->exception_return().value;
+    if (context->cop0->translation_mode() != mode)
+      context->memory->invalidate();
+    else
+      context->memory->clear_reservation();
+    return target;
   }
 
   static fn overflow(execution_context *context, std::uint64_t pc,
                       std::uint32_t delay_slot) noexcept -> std::uint64_t {
-    context->memory->clear_reservation();
-    if (!(context->cop0->registers[12] & 2))
-      context->memory->invalidate();
     context->trap_pc = pc + (delay_slot ? 4 : 0);
-    return context->cop0->exception(12, {pc}, delay_slot != 0).value;
+    return enter_exception(context, 12, pc, delay_slot);
   }
 
   static fn software_exception(execution_context *context, std::uint64_t pc,
                                 std::uint32_t delay_slot,
                                 std::uint32_t code) noexcept -> std::uint64_t {
-    context->memory->clear_reservation();
-    if (!(context->cop0->registers[12] & 2))
-      context->memory->invalidate();
     context->trap_pc = pc + (delay_slot ? 4 : 0);
-    return context->cop0->exception(code, {pc}, delay_slot != 0).value;
+    return enter_exception(context, code, pc, delay_slot);
   }
 
   static fn write_cop0(execution_context *context, std::uint32_t slot,
@@ -570,8 +581,7 @@ private:
       context->issue = error_code::unsupported_performance_counter;
       return;
     }
-    const let old_status = context->cop0->registers[12];
-    const let old_asid = context->cop0->registers[10] & 255;
+    const let old_mode = context->cop0->translation_mode();
     if (wide && (slot == 4 || slot == 20)) {
       const std::uint64_t preserve = slot == 4 ? 0x7fffffULL : 0x1ffffffffULL;
       context->cop0->registers[slot] =
@@ -582,9 +592,7 @@ private:
     else
       context->cop0->write(static_cast<std::uint16_t>(slot),
                            static_cast<std::uint32_t>(value));
-    if (context->memory &&
-        ((slot == 10 && old_asid != (context->cop0->registers[10] & 255)) ||
-         (slot == 12 && ((old_status ^ context->cop0->registers[12]) & 0xfe))))
+    if (context->memory && context->cop0->translation_mode() != old_mode)
       context->memory->invalidate();
   }
 
