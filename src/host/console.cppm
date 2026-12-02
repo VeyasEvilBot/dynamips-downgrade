@@ -3,6 +3,8 @@ module;
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
 #include <asio/io_context.hpp>
+#include <asio/ip/address.hpp>
+#include <asio/ip/tcp.hpp>
 #include <asio/local/stream_protocol.hpp>
 #include <asio/posix/stream_descriptor.hpp>
 #include <fcntl.h>
@@ -18,6 +20,7 @@ module;
 #include <cstdio>
 #include <sys/un.h>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <memory>
@@ -35,6 +38,73 @@ export module host.console;
 import native_fd;
 
 export namespace dynamips::host {
+// Removes Telnet commands and option negotiation from client input in place,
+// keeping state across reads. CR NUL and CR LF reach the guest as CR.
+class telnet_input {
+public:
+  fn filter(std::span<std::byte> bytes) noexcept -> std::size_t {
+    std::size_t kept = 0;
+    for (const let raw : bytes) {
+      const let value = static_cast<std::uint8_t>(raw);
+      switch (state_) {
+      case state::data:
+        if (value == iac)
+          state_ = state::command;
+        else {
+          if (value == '\r')
+            state_ = state::carriage;
+          bytes[kept++] = raw;
+        }
+        break;
+      case state::carriage:
+        state_ = state::data;
+        if (value == iac)
+          state_ = state::command;
+        else if (value != 0 && value != '\n')
+          bytes[kept++] = raw;
+        break;
+      case state::command:
+        if (value == iac) {
+          bytes[kept++] = raw;
+          state_ = state::data;
+        } else if (value >= will && value <= dont)
+          state_ = state::option;
+        else if (value == subnegotiation)
+          state_ = state::sub;
+        else
+          state_ = state::data;
+        break;
+      case state::option:
+        state_ = state::data;
+        break;
+      case state::sub:
+        if (value == iac)
+          state_ = state::sub_command;
+        break;
+      case state::sub_command:
+        state_ = value == subnegotiation_end ? state::data : state::sub;
+        break;
+      }
+    }
+    return kept;
+  }
+
+  fn reset() noexcept -> void { state_ = state::data; }
+
+private:
+  static constexpr std::uint8_t iac = 255, will = 251, dont = 254;
+  static constexpr std::uint8_t subnegotiation = 250, subnegotiation_end = 240;
+  enum class state : std::uint8_t {
+    data,
+    carriage,
+    command,
+    option,
+    sub,
+    sub_command
+  };
+  state state_ = state::data;
+};
+
 // One execution owner. Completion handlers run only in poll() or close().
 class console_transport {
 public:
@@ -94,6 +164,51 @@ public:
     } catch (const std::system_error &error) {
       return std::unexpected(error.code());
     }
+  }
+
+  // A Telnet console on a TCP port (0 picks a free one), accepting one client
+  // at a time. The server echoes and suppresses go-ahead, as a terminal
+  // server line does.
+  [[nodiscard]] static fn listen_tcp(std::string_view address,
+                                      std::uint16_t port) noexcept
+      -> std::expected<std::unique_ptr<console_transport>, std::error_code> {
+    try {
+      let result = std::unique_ptr<console_transport>{new console_transport};
+      result->persistent_ = true;
+      result->telnet_ = true;
+      std::error_code error;
+      const let host = asio::ip::make_address(
+          address.empty() ? std::string_view{"127.0.0.1"} : address, error);
+      if (error)
+        return std::unexpected(error);
+      const asio::ip::tcp::endpoint endpoint{host, port};
+      error = result->tcp_acceptor_.open(endpoint.protocol(), error);
+      if (error)
+        return std::unexpected(error);
+      error = result->tcp_acceptor_.set_option(
+          asio::ip::tcp::acceptor::reuse_address{true}, error);
+      if (error)
+        return std::unexpected(error);
+      error = result->tcp_acceptor_.bind(endpoint, error);
+      if (error)
+        return std::unexpected(error);
+      error = result->tcp_acceptor_.listen(1, error);
+      if (error)
+        return std::unexpected(error);
+      return result;
+    } catch (const std::bad_alloc &) {
+      return std::unexpected(
+          std::make_error_code(std::errc::not_enough_memory));
+    } catch (const std::system_error &error) {
+      return std::unexpected(error.code());
+    }
+  }
+
+  // The bound TCP port, useful when listening on port numbers chosen by tests.
+  fn tcp_port() const noexcept -> std::uint16_t {
+    std::error_code error;
+    const let endpoint = tcp_acceptor_.local_endpoint(error);
+    return error ? 0 : endpoint.port();
   }
 
   [[nodiscard]] static fn adopt(file_descriptor descriptor) noexcept
@@ -217,6 +332,21 @@ public:
       return bytes.size();
     if (!connected_ || stopping_ || failure_ || tx_size_ != 0)
       return 0;
+    if (telnet_) {
+      // Data bytes equal to IAC are doubled.
+      std::size_t taken = 0, stored = 0;
+      for (; taken < bytes.size() && stored < tx_.size(); taken++) {
+        if (bytes[taken] == std::byte{0xff}) {
+          if (stored + 2 > tx_.size())
+            break;
+          tx_[stored++] = std::byte{0xff};
+        }
+        tx_[stored++] = bytes[taken];
+      }
+      tx_head_ = 0;
+      tx_size_ = stored;
+      return taken;
+    }
     const let count = std::min(bytes.size(), tx_.size());
     std::copy_n(bytes.begin(), count, tx_.begin());
     tx_head_ = 0;
@@ -264,6 +394,9 @@ private:
   asio::io_context context_;
   asio::local::stream_protocol::acceptor acceptor_{context_};
   asio::local::stream_protocol::socket socket_{context_};
+  asio::ip::tcp::acceptor tcp_acceptor_{context_};
+  asio::ip::tcp::socket tcp_socket_{context_};
+  telnet_input telnet_input_;
   asio::signal_set signals_{context_};
   asio::posix::stream_descriptor input_{context_}, output_{context_};
   struct termios attributes_{};
@@ -277,10 +410,38 @@ private:
   bool owns_path_ = false, connected_ = false, input_closed_ = false;
   bool accepting_ = false, reading_ = false, writing_ = false;
   bool stopping_ = false, interrupted_ = false, persistent_ = false;
+  bool telnet_ = false;
 
   console_transport() = default;
 
+  // WILL ECHO, WILL SUPPRESS-GO-AHEAD, DO SUPPRESS-GO-AHEAD, DONT LINEMODE.
+  static constexpr std::array<std::byte, 12> telnet_greeting{
+      std::byte{255}, std::byte{251}, std::byte{1},   std::byte{255},
+      std::byte{251}, std::byte{3},   std::byte{255}, std::byte{253},
+      std::byte{3},   std::byte{255}, std::byte{254}, std::byte{34}};
+
   fn schedule() -> void {
+    if (!connected_ && telnet_) {
+      if (!accepting_ && tcp_acceptor_.is_open()) {
+        accepting_ = true;
+        tcp_acceptor_.async_accept(
+            tcp_socket_, [this](std::error_code error) noexcept {
+              accepting_ = false;
+              if (stopping_)
+                return;
+              if (error) {
+                failure_ = error;
+                return;
+              }
+              connected_ = true;
+              telnet_input_.reset();
+              std::ranges::copy(telnet_greeting, tx_.begin());
+              tx_head_ = 0;
+              tx_size_ = telnet_greeting.size();
+            });
+      }
+      return;
+    }
     if (!connected_) {
       if (!accepting_ && acceptor_.is_open()) {
         accepting_ = true;
@@ -307,14 +468,16 @@ private:
       let completed = [this](std::error_code error,
                               std::size_t count) noexcept {
         reading_ = false;
-        if (stopping_ || (persistent_ && error == asio::error::operation_aborted))
+        if (stopping_ ||
+            (persistent_ && error == asio::error::operation_aborted))
           return;
         if (persistent_ && error) {
           disconnect();
           return;
         }
         rx_head_ = 0;
-        rx_size_ = count;
+        rx_size_ =
+            telnet_ ? telnet_input_.filter(std::span{rx_}.first(count)) : count;
         if (interactive_) {
           const let escape = std::find(
               rx_.begin(), rx_.begin() + static_cast<std::ptrdiff_t>(count),
@@ -331,6 +494,8 @@ private:
       };
       if (terminal_mode_)
         input_.async_read_some(asio::buffer(rx_), std::move(completed));
+      else if (telnet_)
+        tcp_socket_.async_read_some(asio::buffer(rx_), std::move(completed));
       else
         socket_.async_read_some(asio::buffer(rx_), std::move(completed));
     }
@@ -339,7 +504,8 @@ private:
       let completed = [this](std::error_code error,
                               std::size_t count) noexcept {
         writing_ = false;
-        if (stopping_ || (persistent_ && error == asio::error::operation_aborted))
+        if (stopping_ ||
+            (persistent_ && error == asio::error::operation_aborted))
           return;
         if (persistent_ && error) {
           disconnect();
@@ -355,6 +521,8 @@ private:
       const let bytes = asio::buffer(tx_.data() + tx_head_, tx_size_);
       if (terminal_mode_)
         output_.async_write_some(bytes, std::move(completed));
+      else if (telnet_)
+        tcp_socket_.async_write_some(bytes, std::move(completed));
       else
         socket_.async_write_some(bytes, std::move(completed));
     }
@@ -364,6 +532,7 @@ private:
   fn disconnect() noexcept -> void {
     std::error_code ignored;
     ignored = socket_.close(ignored);
+    ignored = tcp_socket_.close(ignored);
     connected_ = false;
     input_closed_ = false;
     rx_head_ = rx_size_ = 0;
@@ -397,6 +566,12 @@ private:
     if (error)
       first = error;
     error = socket_.close(error);
+    if (error && !first)
+      first = error;
+    error = tcp_acceptor_.close(error);
+    if (error && !first)
+      first = error;
+    error = tcp_socket_.close(error);
     if (error && !first)
       first = error;
     error = signals_.cancel(error);
