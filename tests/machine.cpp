@@ -20,6 +20,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import devices.byte_memory;
 import devices.c7200_midplane;
 import devices.gt64120;
@@ -179,7 +181,7 @@ fn rom_contract() -> bool {
       !write && write.error().reason == mem::fault_reason::permission &&
           !protect &&
           protect.error() == mem::mapping_error::invalid_permissions &&
-          memory.fetch<std::uint32_t>({0x2000}) == 0 &&
+          value_equals(memory.fetch<std::uint32_t>({0x2000}), 0) &&
           memory.seal_executable_pages().has_value(),
       "ROM is executable but cannot gain write permission through an alias");
 }
@@ -204,33 +206,40 @@ fn controller_configuration() -> bool {
     return (*memory)->store<std::uint32_t>({0x4000 + offset},
                                            std::byteswap(value));
   };
-  if (!check((*memory)->load<std::uint32_t>({0x4c00}) == 0x01800000 &&
-                 write_address(0x000, 0xffffffff).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4000}) == 0 &&
-                 write_address(0x864, 0).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4864}) == 0 &&
-                 !write_address(0x864, 1) &&
-                 (*memory)->load<std::uint32_t>({0x4020}) == 0x7f000000 &&
-                 write_address(0xcf8, 0x80000000).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cfc}) == 0xab112046 &&
-                 write_address(0xcf8, 0x80000008).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cfc}) == 0x05800003,
-             "GT64120 startup and PCI identity registers preserve legacy byte "
-             "order"))
+  if (!check(
+          value_equals((*memory)->load<std::uint32_t>({0x4c00}), 0x01800000) &&
+              write_address(0x000, 0xffffffff).has_value() &&
+              value_equals((*memory)->load<std::uint32_t>({0x4000}), 0) &&
+              write_address(0x864, 0).has_value() &&
+              value_equals((*memory)->load<std::uint32_t>({0x4864}), 0) &&
+              !write_address(0x864, 1) &&
+              value_equals((*memory)->load<std::uint32_t>({0x4020}),
+                           0x7f000000) &&
+              write_address(0xcf8, 0x80000000).has_value() &&
+              value_equals((*memory)->load<std::uint32_t>({0x4cfc}),
+                           0xab112046) &&
+              write_address(0xcf8, 0x80000008).has_value() &&
+              value_equals((*memory)->load<std::uint32_t>({0x4cfc}),
+                           0x05800003),
+          "GT64120 startup and PCI identity registers preserve legacy byte "
+          "order"))
     return false;
   if (!check(write_address(0xcf8, 0x80000800).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cfc}) == 0xffffffff &&
+                 value_equals((*memory)->load<std::uint32_t>({0x4cfc}),
+                              0xffffffff) &&
                  write_address(0xcf0, 0x80000000).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cf4}) == 0xffffffff &&
-                 (*memory)->load<std::uint32_t>({0x4cf8}) ==
-                     std::byteswap(0x80000800u),
+                 value_equals((*memory)->load<std::uint32_t>({0x4cf4}),
+                              0xffffffff) &&
+                 value_equals((*memory)->load<std::uint32_t>({0x4cf8}),
+                              std::byteswap(0x80000800u)),
              "empty PCI slots return absent IDs with independent configuration "
              "addresses"))
     return false;
   if (!check(
           write_address(0xc1c, 0x12345678).has_value() &&
-              (*memory)->load<std::uint32_t>({0x4c1c}) == 0x78563412 &&
-              (*memory)->load<std::uint32_t>({0x4c18}) == 0 &&
+              value_equals((*memory)->load<std::uint32_t>({0x4c1c}),
+                           0x78563412) &&
+              value_equals((*memory)->load<std::uint32_t>({0x4c18}), 0) &&
               !(*memory)->load<std::uint32_t>({0x4840}),
           "interrupt mask retains state while unsupported DMA registers fault"))
     return false;
@@ -242,7 +251,8 @@ fn controller_configuration() -> bool {
         0xcc0ULL, 0xcc8ULL, 0xcd8ULL}) {
     if (!check(
             write_address(offset, 0x12345678).has_value() &&
-                (*memory)->load<std::uint32_t>({0x4000 + offset}) == 0,
+                value_equals((*memory)->load<std::uint32_t>({0x4000 + offset}),
+                             0),
             "controller decode-window setup matches legacy inactive windows"))
       return false;
   }
@@ -266,36 +276,36 @@ fn controller_configuration() -> bool {
     const std::uint32_t identity =
         (static_cast<std::uint32_t>(bridge.model) << 16) | 0x1011u;
     if (!check(write_address(selector, address).has_value() &&
-                   (*memory)->load<std::uint32_t>({data}) ==
-                       std::byteswap(identity) &&
+                   value_equals((*memory)->load<std::uint32_t>({data}),
+                                std::byteswap(identity)) &&
                    write_address(selector, address | 8).has_value() &&
-                   (*memory)->load<std::uint32_t>({data}) ==
-                       std::byteswap(0x06040000u) &&
+                   value_equals((*memory)->load<std::uint32_t>({data}),
+                                std::byteswap(0x06040000u)) &&
                    write_address(selector, address | 0x18).has_value() &&
                    (*memory)
                        ->store<std::uint32_t>(
                            {data}, std::byteswap(0x00030200u + bridge.device))
                        .has_value() &&
-                   (*memory)->load<std::uint32_t>({data}) ==
-                       std::byteswap(0x00030200u + bridge.device),
+                   value_equals((*memory)->load<std::uint32_t>({data}),
+                                std::byteswap(0x00030200u + bridge.device)),
                "built-in PCI bridges expose identities, class and programmable "
                "bus numbers"))
       return false;
   }
   if (!check(write_address(0xcf8, 0x80000818).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cfc}) ==
-                     std::byteswap(0x00030201u),
+                 value_equals((*memory)->load<std::uint32_t>({0x4cfc}),
+                              std::byteswap(0x00030201u)),
              "bridge configuration is independent across devices and roots"))
     return false;
   bus.reset();
   if (!check(write_address(0xcf8, 0x80000818).has_value() &&
-                 (*memory)->load<std::uint32_t>({0x4cfc}) == 0,
+                 value_equals((*memory)->load<std::uint32_t>({0x4cfc}), 0),
              "reset clears bridge bus-number programming"))
     return false;
   if (!write_address(0xcf8, 0))
     return false;
-  return check((*memory)->load<std::uint32_t>({0x4c1c}) == 0 &&
-                   (*memory)->load<std::uint32_t>({0x4cf8}) == 0,
+  return check(value_equals((*memory)->load<std::uint32_t>({0x4c1c}), 0) &&
+                   value_equals((*memory)->load<std::uint32_t>({0x4cf8}), 0),
                "controller reset restores masks and configuration selectors");
 }
 
@@ -306,30 +316,36 @@ fn empty_port_adapters() -> bool {
     return mem::device_access{
         {0x1e800000 + offset}, std::endian::big, mem::access_size::word};
   };
-  if (!check(endpoint.write(endpoint.context, access(0x60), 0x02020202)
-                     .has_value() &&
-                 endpoint.read(endpoint.context, access(0x60)) == 0x42424242 &&
-                 endpoint.read(endpoint.context, access(0x68)) == 3 &&
-                 endpoint.write(endpoint.context, access(0x68), 0x203)
-                     .has_value() &&
-                 endpoint.read(endpoint.context, access(0x68)) == 0x4203 &&
-                 endpoint.read(endpoint.context, access(0x50)) == 6,
-             "empty adapter bays expose pulled-high EEPROM lines and I/O-slot "
-             "power"))
+  if (!check(
+          endpoint.write(endpoint.context, access(0x60), 0x02020202)
+                  .has_value() &&
+              value_equals(endpoint.read(endpoint.context, access(0x60)),
+                           0x42424242) &&
+              value_equals(endpoint.read(endpoint.context, access(0x68)), 3) &&
+              endpoint.write(endpoint.context, access(0x68), 0x203)
+                  .has_value() &&
+              value_equals(endpoint.read(endpoint.context, access(0x68)),
+                           0x4203) &&
+              value_equals(endpoint.read(endpoint.context, access(0x50)), 6),
+          "empty adapter bays expose pulled-high EEPROM lines and I/O-slot "
+          "power"))
     return false;
-  if (!check(endpoint.write(endpoint.context, access(0x20), 0xffffffff)
-                     .has_value() &&
-                 endpoint.read(endpoint.context, access(0x20)) == 0xffffffff &&
-                 endpoint.read(endpoint.context, access(0x10)) == 0 &&
-                 !endpoint.write(endpoint.context, access(0x68), 0),
-             "adapter masks retain state without fabricating interrupts; "
-             "unsupported shutdown faults"))
+  if (!check(
+          endpoint.write(endpoint.context, access(0x20), 0xffffffff)
+                  .has_value() &&
+              value_equals(endpoint.read(endpoint.context, access(0x20)),
+                           0xffffffff) &&
+              value_equals(endpoint.read(endpoint.context, access(0x10)), 0) &&
+              !endpoint.write(endpoint.context, access(0x68), 0),
+          "adapter masks retain state without fabricating interrupts; "
+          "unsupported shutdown faults"))
     return false;
   midplane.reset();
-  return check(endpoint.read(endpoint.context, access(0x60)) == 0 &&
-                   endpoint.read(endpoint.context, access(0x68)) == 3 &&
-                   endpoint.read(endpoint.context, access(0x20)) == 0,
-               "midplane reset restores EEPROM pins and interrupt masks");
+  return check(
+      value_equals(endpoint.read(endpoint.context, access(0x60)), 0) &&
+          value_equals(endpoint.read(endpoint.context, access(0x68)), 3) &&
+          value_equals(endpoint.read(endpoint.context, access(0x20)), 0),
+      "midplane reset restores EEPROM pins and interrupt masks");
 }
 
 fn serial_board_identity() -> bool {
@@ -377,14 +393,18 @@ fn serial_board_identity() -> bool {
     }
     return word;
   };
-  if (!check(read_word(0, 0) == 0x04ff && read_word(0, 26) == 0x3430 &&
-                 read_word(0, 63) == 0xffff && read_word(1, 0) == 0x0106 &&
-                 read_word(1, 1) == 0x0201 && read_word(1, 63) == 0xffff,
+  if (!check(value_equals(read_word(0, 0), 0x04ff) &&
+                 value_equals(read_word(0, 26), 0x3430) &&
+                 value_equals(read_word(0, 63), 0xffff) &&
+                 value_equals(read_word(1, 0), 0x0106) &&
+                 value_equals(read_word(1, 1), 0x0201) &&
+                 value_equals(read_word(1, 63), 0xffff),
              "clocked CPU/VXR EEPROM reads select independent chips and bound "
              "addresses"))
     return false;
   io.reset();
-  return check(read_word(0, 1) == 0x4001 && read_word(1, 1) == 0x0201,
+  return check(value_equals(read_word(0, 1), 0x4001) &&
+                   value_equals(read_word(1, 1), 0x0201),
                "reset clears serial command state and preserves board images");
 }
 
@@ -395,7 +415,7 @@ fn io_console() -> bool {
       {0x1e840398}, std::endian::big, mem::access_size::word};
   if (!check(
           strobe.write(strobe.context, startup, 0x02000000).has_value() &&
-              strobe.read(strobe.context, startup) == 0 &&
+              value_equals(strobe.read(strobe.context, startup), 0) &&
               strobe.write(strobe.context, startup, 0).has_value(),
           "I/O FPGA startup strobes are accepted and read zero as in legacy"))
     return false;
@@ -409,14 +429,16 @@ fn io_console() -> bool {
       !endpoint.write(endpoint.context, access(0x454), 4))
     return false;
   const std::array input{std::byte{'C'}};
-  if (!check(endpoint.write(endpoint.context, access(0x41c), 'A').has_value() &&
-                 endpoint.write(endpoint.context, access(0x45c), 'B')
-                     .has_value() &&
-                 io.receive(input) == 1 &&
-                 endpoint.read(endpoint.context, access(0x40c)) == 5 &&
-                 endpoint.read(endpoint.context, access(0x41c)) == 'C' &&
-                 endpoint.read(endpoint.context, access(0x40c)) == 4,
-             "SCN2681 status and RX follow queued console data"))
+  if (!check(
+          endpoint.write(endpoint.context, access(0x41c), 'A').has_value() &&
+              endpoint.write(endpoint.context, access(0x45c), 'B')
+                  .has_value() &&
+              io.receive(input) == 1 &&
+              value_equals(endpoint.read(endpoint.context, access(0x40c)), 5) &&
+              value_equals(endpoint.read(endpoint.context, access(0x41c)),
+                           'C') &&
+              value_equals(endpoint.read(endpoint.context, access(0x40c)), 4),
+          "SCN2681 status and RX follow queued console data"))
     return false;
   bool correct = true;
   for (const bool auxiliary : {false, true}) {
@@ -435,7 +457,7 @@ fn io_console() -> bool {
   for (unsigned i = 0; i < jit::uart::capacity; i++)
     if (!endpoint.write(endpoint.context, access(0x41c), 'X'))
       return false;
-  if (!check(endpoint.read(endpoint.context, access(0x40c)) == 0 &&
+  if (!check(value_equals(endpoint.read(endpoint.context, access(0x40c)), 0) &&
                  !endpoint.write(endpoint.context, access(0x41c), 'Y'),
              "full console queue removes TX-ready and rejects overflow"))
     return false;
@@ -448,9 +470,10 @@ fn io_console() -> bool {
                                  first = false;
                                  return 17;
                                });
-  if (!check(partial && *partial == 17 &&
-                 endpoint.read(endpoint.context, access(0x40c)) == 4,
-             "partial host drain restores TX readiness"))
+  if (!check(
+          partial && *partial == 17 &&
+              value_equals(endpoint.read(endpoint.context, access(0x40c)), 4),
+          "partial host drain restores TX readiness"))
     return false;
   io.reset();
   const let empty =
@@ -459,7 +482,7 @@ fn io_console() -> bool {
                    -> std::expected<std::size_t, int> { return bytes.size(); });
   return check(
       empty && *empty == 0 &&
-          endpoint.read(endpoint.context, access(0x204)) == 4,
+          value_equals(endpoint.read(endpoint.context, access(0x204)), 4),
       "I/O FPGA reset clears queues and restores packed NVRAM control");
 }
 
@@ -499,10 +522,12 @@ fn mapped_memory() -> bool {
           "seed odd physical page"))
     return false;
   const let run = (*board)->run_slice(40);
-  if (!check(run && (*board)->cpu().registers[4] == 0x1234 &&
-                 (*board)->cpu().registers[5] == 0x5678 &&
-                 memory.load<std::uint32_t>({machine::cached_base}) == 0x1234,
-             "guest TLBWI routes paired mapped pages to physical RAM"))
+  if (!check(
+          run && (*board)->cpu().registers[4] == 0x1234 &&
+              (*board)->cpu().registers[5] == 0x5678 &&
+              value_equals(memory.load<std::uint32_t>({machine::cached_base}),
+                           0x1234),
+          "guest TLBWI routes paired mapped pages to physical RAM"))
     return false;
   (*board)->reset();
   return check(!memory.load<std::uint32_t>({0x60000000}),
@@ -549,13 +574,17 @@ fn composition() -> bool {
   if (!check(
           (*board)->cpu().pc.value == model.cpu.reset.value &&
               (*board)->ios_entry() == 0xffffffff80003000ULL &&
-              memory.fetch<std::uint32_t>({model.cpu.reset.value}) ==
-                  boot_words[0] &&
-              memory.load<std::uint32_t>({machine::cached_base + 0x3000}) ==
-                  ios_words[0] &&
-              memory.load<std::uint32_t>({machine::uncached_base + 0x3100}) ==
-                  0 &&
-              memory.load<std::uint32_t>({machine::cached_base + 0x2000}) == 0,
+              value_equals(memory.fetch<std::uint32_t>({model.cpu.reset.value}),
+                           boot_words[0]) &&
+              value_equals(
+                  memory.load<std::uint32_t>({machine::cached_base + 0x3000}),
+                  ios_words[0]) &&
+              value_equals(
+                  memory.load<std::uint32_t>({machine::uncached_base + 0x3100}),
+                  0) &&
+              value_equals(
+                  memory.load<std::uint32_t>({machine::cached_base + 0x2000}),
+                  0),
           "reset fetch, IOS placement, BSS and RAM aliases use the model"))
     return false;
   const let first = (*board)->run_slice(100);
@@ -579,16 +608,18 @@ fn composition() -> bool {
              "reserve RAM before reset"))
     return false;
   (*board)->reset();
-  if (!check(memory.store_conditional<std::uint32_t>(
-                 {machine::cached_base + 0x2000}, 0) == false,
+  if (!check(value_equals(memory.store_conditional<std::uint32_t>(
+                              {machine::cached_base + 0x2000}, 0),
+                          false),
              "reset clears reservation"))
     return false;
   if (!check((*board)->cpu().pc.value == model.cpu.reset.value &&
                  (*board)->cpu().registers[1] == 0 &&
                  (*board)->cpu().registers[29] == model.cpu.boot_stack.value &&
                  uart.output().empty() &&
-                 memory.load<std::uint32_t>(
-                     {machine::uncached_base + 0x2000}) == 0x12345678,
+                 value_equals(memory.load<std::uint32_t>(
+                                  {machine::uncached_base + 0x2000}),
+                              0x12345678),
              "warm reset restores CPU/devices and preserves RAM"))
     return false;
   const let warm = (*board)->run_slice(100);
@@ -745,18 +776,20 @@ fn byte_memory_contract() -> bool {
   let &endpoint = *descriptor.endpoint;
   const mem::device_access word{
       {0x100004}, std::endian::big, mem::access_size::word};
-  if (!check(endpoint.write(endpoint.context, word, 0x12345678).has_value() &&
-                 endpoint.read(endpoint.context, word) == 0x12345678 &&
-                 bytes[4] == std::byte{0x12} && bytes[7] == std::byte{0x78},
-             "byte memory stores big-endian words"))
+  if (!check(
+          endpoint.write(endpoint.context, word, 0x12345678).has_value() &&
+              value_equals(endpoint.read(endpoint.context, word), 0x12345678) &&
+              bytes[4] == std::byte{0x12} && bytes[7] == std::byte{0x78},
+          "byte memory stores big-endian words"))
     return false;
   const mem::device_access little{
       {0x100004}, std::endian::little, mem::access_size::word};
-  if (!check(endpoint.read(endpoint.context, little) == 0x78563412 &&
-                 !endpoint.write(
-                     endpoint.context,
-                     {{0x100010}, std::endian::big, mem::access_size::byte}, 1),
-             "byte memory respects access order and backing bounds"))
+  if (!check(
+          value_equals(endpoint.read(endpoint.context, little), 0x78563412) &&
+              !endpoint.write(
+                  endpoint.context,
+                  {{0x100010}, std::endian::big, mem::access_size::byte}, 1),
+          "byte memory respects access order and backing bounds"))
     return false;
   jit::devices::bus bus;
   if (!check(bus.add({{0x100000}, bytes.size()}, descriptor).has_value(),
@@ -774,18 +807,22 @@ fn rom_service_queues() -> bool {
                                             .iomem_megabytes = 0}};
   let &sizes = *geometry.descriptor().endpoint;
   if (!check(
-          sizes.read(
-              sizes.context,
-              {{0x16000018}, std::endian::big, mem::access_size::word}) == 4 &&
-              sizes.read(sizes.context, {{0x1600001c},
-                                         std::endian::big,
-                                         mem::access_size::word}) == 128 &&
-              sizes.read(sizes.context, {{0x16000020},
-                                         std::endian::big,
-                                         mem::access_size::word}) == 0 &&
-              sizes.read(sizes.context, {{0x1600001c},
-                                         std::endian::little,
-                                         mem::access_size::word}) == 0x80000000,
+          value_equals(sizes.read(sizes.context, {{0x16000018},
+                                                  std::endian::big,
+                                                  mem::access_size::word}),
+                       4) &&
+              value_equals(sizes.read(sizes.context, {{0x1600001c},
+                                                      std::endian::big,
+                                                      mem::access_size::word}),
+                           128) &&
+              value_equals(sizes.read(sizes.context, {{0x16000020},
+                                                      std::endian::big,
+                                                      mem::access_size::word}),
+                           0) &&
+              value_equals(sizes.read(sizes.context, {{0x1600001c},
+                                                      std::endian::little,
+                                                      mem::access_size::word}),
+                           0x80000000),
           "ROM memory geometry uses megabytes for ROM/IOMEM and KiB for NVRAM"))
     return false;
 
@@ -815,17 +852,20 @@ fn rom_service_queues() -> bool {
              "map ROM service registers"))
     return false;
   let &guest = **memory;
-  if (!check(guest.load<std::uint32_t>({0x8000}) == 0x1e94b3df &&
-                 guest.load<std::uint32_t>({0x8044}) == 0xbe000000 &&
-                 guest.load<std::uint32_t>({0x8028}) == 0x80008000 &&
-                 guest.load<std::uint32_t>({0x802c}) == 8 &&
-                 guest.load<std::uint32_t>({0x8014}) == 256 &&
-                 guest.load<std::uint32_t>({0x8024}) == 0x2142 &&
-                 guest.load<std::uint32_t, std::endian::little>({0x8014}) ==
-                     0x00010000 &&
-                 guest.load<std::uint32_t, std::endian::little>({0x802c}) ==
-                     0x08000000,
-             "ROM identification register matches the real firmware"))
+  if (!check(
+          value_equals(guest.load<std::uint32_t>({0x8000}), 0x1e94b3df) &&
+              value_equals(guest.load<std::uint32_t>({0x8044}), 0xbe000000) &&
+              value_equals(guest.load<std::uint32_t>({0x8028}), 0x80008000) &&
+              value_equals(guest.load<std::uint32_t>({0x802c}), 8) &&
+              value_equals(guest.load<std::uint32_t>({0x8014}), 256) &&
+              value_equals(guest.load<std::uint32_t>({0x8024}), 0x2142) &&
+              value_equals(
+                  guest.load<std::uint32_t, std::endian::little>({0x8014}),
+                  0x00010000) &&
+              value_equals(
+                  guest.load<std::uint32_t, std::endian::little>({0x802c}),
+                  0x08000000),
+          "ROM identification register matches the real firmware"))
     return false;
   const let query = [&](std::string_view name) {
     if (!guest.store<std::uint32_t>({0x8058}, 3))
@@ -844,25 +884,28 @@ fn rom_service_queues() -> bool {
                                       static_cast<unsigned char>(byte)))
         return false;
     return guest.store<std::uint32_t>({0x8058}, 1).has_value() &&
-           guest.load<std::uint32_t>({0x8058}) == 0;
+           value_equals(guest.load<std::uint32_t>({0x8058}), 0);
   };
-  if (!check(query("MISSING") &&
-                 guest.load<std::uint32_t>({0x8058}) == UINT32_MAX &&
-                 guest.load<std::uint32_t>({0x8054}) == 0,
-             "missing ROMMON variables report failure without stale data"))
+  if (!check(
+          query("MISSING") &&
+              value_equals(guest.load<std::uint32_t>({0x8058}), UINT32_MAX) &&
+              value_equals(guest.load<std::uint32_t>({0x8054}), 0),
+          "missing ROMMON variables report failure without stale data"))
     return false;
-  if (!check(query("BOOT_TEST") && guest.load<std::uint32_t>({0x8058}) == 0,
+  if (!check(query("BOOT_TEST") &&
+                 value_equals(guest.load<std::uint32_t>({0x8058}), 0),
              "query a borrowed boot variable"))
     return false;
   for (const char byte : std::string_view{"flash:image.bin"})
-    if (!check(guest.load<std::uint32_t>({0x8054}) ==
-                   static_cast<unsigned char>(byte),
+    if (!check(value_equals(guest.load<std::uint32_t>({0x8054}),
+                            static_cast<unsigned char>(byte)),
                "read ROMMON value through the data register"))
       return false;
-  if (!check(guest.load<std::uint32_t>({0x8054}) == 0 &&
-                 guest.load<std::uint32_t>({0x8054}) == 0 && query("EMPTY") &&
-                 guest.load<std::uint32_t>({0x8058}) == 0 &&
-                 guest.load<std::uint32_t>({0x8054}) == 0,
+  if (!check(value_equals(guest.load<std::uint32_t>({0x8054}), 0) &&
+                 value_equals(guest.load<std::uint32_t>({0x8054}), 0) &&
+                 query("EMPTY") &&
+                 value_equals(guest.load<std::uint32_t>({0x8058}), 0) &&
+                 value_equals(guest.load<std::uint32_t>({0x8054}), 0),
              "empty ROMMON values remain distinct from missing variables"))
     return false;
   if (!check(
@@ -871,8 +914,8 @@ fn rom_service_queues() -> bool {
           "guest updates shadow immutable boot defaults without changing them"))
     return false;
   for (const char byte : std::string_view{"override"})
-    if (!check(guest.load<std::uint32_t>({0x8054}) ==
-                   static_cast<unsigned char>(byte),
+    if (!check(value_equals(guest.load<std::uint32_t>({0x8054}),
+                            static_cast<unsigned char>(byte)),
                "read updated boot variable"))
       return false;
   if (!guest.store<std::uint32_t>({0x8058}, 3))
@@ -882,16 +925,18 @@ fn rom_service_queues() -> bool {
       return false;
   if (!check(
           guest.store<std::uint32_t>({0x8058}, 2).has_value() &&
-              guest.load<std::uint32_t>({0x8058}) == UINT32_MAX &&
-              query("BOOT_TEST") && guest.load<std::uint32_t>({0x8058}) == 0 &&
+              value_equals(guest.load<std::uint32_t>({0x8058}), UINT32_MAX) &&
+              query("BOOT_TEST") &&
+              value_equals(guest.load<std::uint32_t>({0x8058}), 0) &&
               guest.store<std::uint32_t>({0x8058}, 1).has_value() &&
-              guest.load<std::uint32_t>({0x8058}) == UINT32_MAX,
+              value_equals(guest.load<std::uint32_t>({0x8058}), UINT32_MAX),
           "oversized queries recover and malformed assignments report failure"))
     return false;
   bus.reset();
-  if (!check(guest.load<std::uint32_t>({0x8058}) == 0 &&
-                 guest.load<std::uint32_t>({0x8054}) == 0 &&
-                 query("BOOT_TEST") && guest.load<std::uint32_t>({0x8058}) == 0,
+  if (!check(value_equals(guest.load<std::uint32_t>({0x8058}), 0) &&
+                 value_equals(guest.load<std::uint32_t>({0x8054}), 0) &&
+                 query("BOOT_TEST") &&
+                 value_equals(guest.load<std::uint32_t>({0x8058}), 0),
              "reset clears transaction state and retains the supplied "
              "environment"))
     return false;
@@ -1023,7 +1068,7 @@ fn real_rom(const char *path) -> bool {
       instructions += result->instructions;
     }
   }();
-  if (!check(output_ok && first == 0x0ff004a8 && boot &&
+  if (!check(output_ok && value_equals(first, 0x0ff004a8) && boot &&
                  boot->reason == jit::stop_reason::handoff,
              "real C7200 ROM reaches the loaded ELF handoff boundary")) {
     if (!boot &&
@@ -1045,8 +1090,9 @@ fn real_rom(const char *path) -> bool {
                 (*board)->cpu().cop0.registers[9] > 0 &&
                 (*board)->cpu().cop0.registers[9] < 1000000 &&
                 (*board)->cpu().cop0.registers[11] == 1000000 &&
-                (*board)->memory().load<std::uint64_t>(
-                    {0xffffffff80003ff8ULL}) == 0xffffffffbfc00008ULL &&
+                value_equals((*board)->memory().load<std::uint64_t>(
+                                 {0xffffffff80003ff8ULL}),
+                             0xffffffffbfc00008ULL) &&
                 std::string_view{output[0].data(), written[0]} ==
                     "ROMMON emulation microcode.\n\nLaunching IOS image at "
                     "0x80008000...\n" &&
@@ -1064,8 +1110,9 @@ fn real_rom(const char *path) -> bool {
               (*board)->cpu().cop0.registers[12] == 0x00400000 &&
               (*board)->cpu().cop0.registers[15] == 0x2721 &&
               (*board)->cpu().cop0.registers[11] == 0 && nvram_first &&
-              (*board)->memory().load<std::uint8_t>({0xffffffffbe000080ULL}) ==
-                  *nvram_first,
+              value_equals((*board)->memory().load<std::uint8_t>(
+                               {0xffffffffbe000080ULL}),
+                           *nvram_first),
           "reset restores CP0 bootstrap state and preserves initialized NVRAM"))
     return false;
   board->reset();
@@ -1094,18 +1141,22 @@ fn main(int argc, char **argv) -> int {
   dynamips::devices::c7200_midplane midplane;
   let &endpoint = *midplane.descriptor().endpoint;
   if (!check(
-          endpoint.read(
-              endpoint.context,
-              {{0x1e80007b}, std::endian::big, mem::access_size::byte}) == 0 &&
+          value_equals(
+              endpoint.read(
+                  endpoint.context,
+                  {{0x1e80007b}, std::endian::big, mem::access_size::byte}),
+              0) &&
               endpoint
                   .write(
                       endpoint.context,
                       {{0x1e80007b}, std::endian::big, mem::access_size::byte},
                       0xff)
                   .has_value() &&
-              endpoint.read(endpoint.context, {{0x1e80007b},
-                                               std::endian::big,
-                                               mem::access_size::byte}) == 0 &&
+              value_equals(
+                  endpoint.read(
+                      endpoint.context,
+                      {{0x1e80007b}, std::endian::big, mem::access_size::byte}),
+                  0) &&
               !endpoint.read(
                   endpoint.context,
                   {{0x1e80007c}, std::endian::big, mem::access_size::byte}),
@@ -1113,9 +1164,10 @@ fn main(int argc, char **argv) -> int {
     return 1;
   dynamips::devices::c7200_iofpga io;
   let &probe = *io.descriptor().endpoint;
-  if (!check(probe.read(probe.context, {{0x1e8403a0},
-                                        std::endian::big,
-                                        mem::access_size::half}) == 0 &&
+  if (!check(value_equals(probe.read(probe.context, {{0x1e8403a0},
+                                                     std::endian::big,
+                                                     mem::access_size::half}),
+                          0) &&
                  !probe.read(
                      probe.context,
                      {{0x1e8403a2}, std::endian::big, mem::access_size::half}),

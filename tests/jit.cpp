@@ -16,6 +16,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import jit.ir;
 import jit.mips64;
 import jit.amd64;
@@ -347,7 +349,7 @@ fn memory_operations() -> void {
                 state[5] == state[4],
             "native load/store widths, sign extension and signed offset");
     require(ram[0] == std::byte{0x80} && ram[3] == std::byte{1} &&
-                (*memory)->load<std::uint64_t>({0x1010}) == 0,
+                value_equals((*memory)->load<std::uint64_t>({0x1010}), 0),
             "guest stores use guest byte order and architectural zero");
   }
   constexpr std::array faulting{mips::instruction_word{0x34011111},
@@ -437,7 +439,7 @@ fn mmio_console() -> void {
   require(
       result && *result == 0x1044 && console.output() == "hello\n" &&
           state[3] == 1 && state[5] == 10 &&
-          guest.load<std::uint32_t>({0x2000}) == 10,
+          value_equals(guest.load<std::uint32_t>({0x2000}), 10),
       "native guest writes exact console bytes, reads status and accesses RAM");
   require(native->run(state, guest).has_value() &&
               console.output() == "hello\nhello\n",
@@ -460,12 +462,13 @@ fn mmio_console() -> void {
           failed.error().access.reason == mem::fault_reason::bus &&
           state[2] == 'X' && console.output() == "hello\nhello\nX",
       "MMIO fault preserves earlier effects and suppresses later instructions");
-  require(guest.store<std::uint32_t, std::endian::little>({0x8000}, 0x21000000)
-                  .has_value() &&
-              console.output() == "hello\nhello\nX!" &&
-              guest.load<std::uint32_t, std::endian::little>({0x8004}) ==
-                  0x01000000,
-          "device register byte order is explicit");
+  require(
+      guest.store<std::uint32_t, std::endian::little>({0x8000}, 0x21000000)
+              .has_value() &&
+          console.output() == "hello\nhello\nX!" &&
+          value_equals(guest.load<std::uint32_t, std::endian::little>({0x8004}),
+                       0x01000000),
+      "device register byte order is explicit");
   const let unsupported = guest.store<std::uint16_t>({0x8000}, 1);
   require(!unsupported &&
               unsupported.error().reason == mem::fault_reason::unsupported_size,
@@ -473,7 +476,7 @@ fn mmio_console() -> void {
   for (std::size_t i = console.output().size(); i < jit::uart::capacity; i++)
     require(guest.store<std::uint32_t>({0x8000}, 'A').has_value(),
             "fill bounded console");
-  require(guest.load<std::uint32_t>({0x8004}) == 0,
+  require(value_equals(guest.load<std::uint32_t>({0x8004}), 0),
           "full UART clears ready status");
   const let full = fault_native->run(state, guest);
   require(!full && full.error().pc == 0x1008 &&
@@ -1410,7 +1413,7 @@ fn memory_barriers() -> void {
   const let result = (*dispatch)->run_slice(state, 100);
   require(!result && result.error().pc == 0x1014 &&
               state.registers[3] == 0xab &&
-              (*memory)->load<std::uint32_t>({0x1100}) == 0xab,
+              value_equals((*memory)->load<std::uint32_t>({0x1100}), 0xab),
           "guest stores complete before loads across SYNC");
 }
 
@@ -1503,8 +1506,9 @@ fn cp0_clock() -> void {
               .has_value(),
           "reserve RAM before timer interrupt");
   const let interrupted = (*dispatch)->run_slice(state, 100, 100);
-  require((*memory)->store_conditional<std::uint32_t>({0xffffffff80000080ULL},
-                                                      1) == false,
+  require(value_equals((*memory)->store_conditional<std::uint32_t>(
+                           {0xffffffff80000080ULL}, 1),
+                       false),
           "timer interrupt clears linked reservation");
   require(
       !interrupted && interrupted.error().pc == 0xffffffff80000184ULL &&
@@ -1835,7 +1839,8 @@ fn cop1_memory_transfers() -> void {
           "seed COP1 load bits");
   require(
       native->run(registers, **memory, nullptr, nullptr, &cop1).has_value() &&
-          (*memory)->load<std::uint64_t>({0x1000}) == cop1.registers[0] &&
+          value_equals((*memory)->load<std::uint64_t>({0x1000}),
+                       cop1.registers[0]) &&
           cop1.registers[31] == 0xfedcba9876543210ULL &&
           registers[2] == cop1.registers[31],
       "COP1 memory transfers preserve every bit in f0 and f31");
@@ -1853,7 +1858,8 @@ fn cop1_memory_transfers() -> void {
   const let absent = native->run(registers, **memory, nullptr, nullptr, &cop1);
   require(
       !absent && absent.error().pc == 0x8004 && cop1.registers[31] == 99 &&
-          (*memory)->load<std::uint64_t>({0x1ff8}) == cop1.registers[0],
+          value_equals((*memory)->load<std::uint64_t>({0x1ff8}),
+                       cop1.registers[0]),
       "faulting COP1 load preserves its destination and the preceding store");
 }
 
@@ -1889,10 +1895,10 @@ fn linked_word_operations() -> void {
                 registers[2] == (scenario == 2   ? 0xffffffff80000000ULL
                                  : scenario == 1 ? 0
                                                  : 1) &&
-                (*memory)->load<std::uint32_t>({0x1000}) == (scenario == 2 ? 0u
-                                                             : scenario == 1
-                                                                 ? 0x7fffffffu
-                                                                 : 0x80000000u),
+                value_equals((*memory)->load<std::uint32_t>({0x1000}),
+                             (scenario == 2   ? 0u
+                              : scenario == 1 ? 0x7fffffffu
+                                              : 0x80000000u)),
             "SC reports success, rejects intervening stores, and retains r0 "
             "effects");
   }
@@ -1911,8 +1917,9 @@ fn linked_word_operations() -> void {
     mips::cop0_state cp0;
     require((*memory)->load_linked<std::uint32_t>({0x1000}).has_value() &&
                 native->run(registers, **memory, &cp0).has_value() &&
-                (*memory)->store_conditional<std::uint32_t>({0x1000}, 1) ==
-                    false,
+                value_equals(
+                    (*memory)->store_conditional<std::uint32_t>({0x1000}, 1),
+                    false),
             "SYSCALL, ERET and overflow invalidate linked reservations");
   }
 }
@@ -2511,8 +2518,9 @@ fn breakpoint_exceptions() -> void {
                   "BREAK enters exception nine with precise EPC/BD and nested "
                   "state");
         }
-        require((*memory)->store_conditional<std::uint32_t>({0x1000}, 1) ==
-                    annulled,
+        require(value_equals(
+                    (*memory)->store_conditional<std::uint32_t>({0x1000}, 1),
+                    annulled),
                 "only an executed BREAK clears the linked reservation");
       }
     }
@@ -2922,7 +2930,7 @@ fn bounded_native_traces() -> void {
   require(!fault && fault.error().pc == 0x1008 &&
               fault.error().completed_instructions == 2 &&
               state.registers[1] == 1 &&
-              (*memory)->load<std::uint32_t>({0x1100}) == 1,
+              value_equals((*memory)->load<std::uint32_t>({0x1100}), 1),
           "faults retain earlier stores and report the exact completed "
           "instruction prefix");
 
@@ -2935,10 +2943,11 @@ fn bounded_native_traces() -> void {
   state.registers[3] = 0x3004;
   state.registers[2] = 0x24040009;
   const let changed = (**native).code.execute(session, code, 1000, 64);
-  require(changed && changed->instructions == 1 && changed->next_pc == 0x1004 &&
-              state.registers[4] == 0 &&
-              (*memory)->fetch<std::uint32_t>({0x1004}) == 0x24040009,
-          "code alias writes exit before executing stale native instructions");
+  require(
+      changed && changed->instructions == 1 && changed->next_pc == 0x1004 &&
+          state.registers[4] == 0 &&
+          value_equals((*memory)->fetch<std::uint32_t>({0x1004}), 0x24040009),
+      "code alias writes exit before executing stale native instructions");
 
   std::pmr::monotonic_buffer_resource arena{scratch.data(), scratch.size(),
                                             std::pmr::null_memory_resource()};
@@ -2973,7 +2982,7 @@ fn bounded_native_traces() -> void {
   require(resumed && resumed->reason == amd64::exit_reason::completed &&
               resumed->instructions == 4 && resumed->blocks == 1 &&
               resumed->accounted_instructions == 0 && state.registers[4] == 1 &&
-              (*memory)->load<std::uint32_t>({0x1100}) == 9,
+              value_equals((*memory)->load<std::uint32_t>({0x1100}), 9),
           "session reuse clears exception, fault, trace and write-exit state");
   require((*memory)->store<std::uint32_t>({0x1000}, 0).has_value() &&
               outer.modified,
@@ -3563,12 +3572,12 @@ fn example_program() -> void {
                 console.output() == "sum=6\n" && state[7] == 6 &&
                 state[8] == 6 && state[10] == 0,
             "complex example computes and transmits the result");
-    require((*memory)->load<std::uint64_t>({0x2000}) == 4 &&
-                (*memory)->load<std::uint64_t>({0x2008}) == 2 &&
-                (*memory)->load<std::uint64_t>({0x2010}) == 6 &&
-                (*memory)->load<std::uint32_t>({0x2018}) == 0 &&
-                (*memory)->load<std::uint32_t>({0x201c}) == 1 &&
-                (*memory)->load<std::uint32_t>({0x2050}) == '6',
+    require(value_equals((*memory)->load<std::uint64_t>({0x2000}), 4) &&
+                value_equals((*memory)->load<std::uint64_t>({0x2008}), 2) &&
+                value_equals((*memory)->load<std::uint64_t>({0x2010}), 6) &&
+                value_equals((*memory)->load<std::uint32_t>({0x2018}), 0) &&
+                value_equals((*memory)->load<std::uint32_t>({0x201c}), 1) &&
+                value_equals((*memory)->load<std::uint32_t>({0x2050}), '6'),
             "example leaves operands, sum, check, status and output in RAM");
   }
 }

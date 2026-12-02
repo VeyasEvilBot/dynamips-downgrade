@@ -10,6 +10,8 @@
 #include <span>
 #include <string_view>
 #include <dynamips/macros.h>
+
+#include "expected_value.h"
 import jit.memory;
 import jit.mips64;
 import jit.mmu;
@@ -244,8 +246,9 @@ fn irq_and_asid() -> void {
               .has_value(),
           "map extended user data");
   f.state.cop0.registers[12] = 0x30;
-  require(f.memory->load<std::uint32_t>({0x100000000ULL}) == 0x12345678,
-          "warm user extended translation");
+  require(
+      value_equals(f.memory->load<std::uint32_t>({0x100000000ULL}), 0x12345678),
+      "warm user extended translation");
   f.state.cop0.registers[12] = 0x8031;
   f.state.cop0.registers[13] = 0x8000;
   f.state.pc = {0x4000};

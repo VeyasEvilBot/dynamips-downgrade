@@ -11,6 +11,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import jit.devices;
 import jit.mips64;
 import machine.interrupts;
@@ -129,7 +131,7 @@ fn uart_levels() -> void {
   write(0x414, 5);
   write(0x42c, 1);
   require((state.registers[13] & 0x2000) &&
-              endpoint.read(endpoint.context, access(0x42c)) == 1,
+              value_equals(endpoint.read(endpoint.context, access(0x42c)), 1),
           "enabled empty transmitter asserts a level interrupt");
   state.write(13, 0x100);
   require(state.registers[13] == 0x8000a124,
@@ -140,21 +142,23 @@ fn uart_levels() -> void {
   const std::array input_bytes{std::byte{'x'}, std::byte{'y'}};
   require(io.receive(input_bytes) == 2 && (state.registers[13] & 0x2000),
           "console RX asserts the masked input source");
-  require(endpoint.read(endpoint.context, access(0x41c)) == 'x' &&
-              (state.registers[13] & 0x2000) &&
-              endpoint.read(endpoint.context, access(0x41c)) == 'y' &&
-              !(state.registers[13] & 0x2000),
-          "RX remains asserted until the last queued byte is consumed");
+  require(
+      value_equals(endpoint.read(endpoint.context, access(0x41c)), 'x') &&
+          (state.registers[13] & 0x2000) &&
+          value_equals(endpoint.read(endpoint.context, access(0x41c)), 'y') &&
+          !(state.registers[13] & 0x2000),
+      "RX remains asserted until the last queued byte is consumed");
   require(io.receive(input_bytes) == 2, "queue data before receiver disable");
   write(0x414, 2);
   require(io.receive(input_bytes) == 0 &&
               (endpoint.read(endpoint.context, access(0x40c)).value() & 1) &&
               (state.registers[13] & 0x2000),
           "receiver disable retains unread FIFO status and interrupt");
-  require(endpoint.read(endpoint.context, access(0x41c)) == 'x' &&
-              endpoint.read(endpoint.context, access(0x41c)) == 'y' &&
-              !(state.registers[13] & 0x2000),
-          "disabled receiver still permits reading its pending bytes");
+  require(
+      value_equals(endpoint.read(endpoint.context, access(0x41c)), 'x') &&
+          value_equals(endpoint.read(endpoint.context, access(0x41c)), 'y') &&
+          !(state.registers[13] & 0x2000),
+      "disabled receiver still permits reading its pending bytes");
   write(0x414, 5);
   write(0x42c, 1);
   for (unsigned i = 0; i < jit::uart::capacity; i++)

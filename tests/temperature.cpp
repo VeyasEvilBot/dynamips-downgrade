@@ -4,6 +4,8 @@
 #include <print>
 #include <string_view>
 #include <dynamips/macros.h>
+
+#include "expected_value.h"
 import devices.c7200_iofpga;
 import devices.c7200_midplane;
 import devices.c7200_environment;
@@ -163,7 +165,7 @@ fn environment_inputs() -> void {
   };
   select(8);
   for (unsigned i = 0; i < 9; i++)
-    require(adc.read(adc.context, sample) == 111,
+    require(value_equals(adc.read(adc.context, sample), 111),
             "ADC exposes configured raw input throughout the nine-sample read");
   require(power
               .write(power.context,
@@ -172,16 +174,17 @@ fn environment_inputs() -> void {
               .has_value(),
           "disable second supply through midplane");
   select(0);
-  require(adc.read(adc.context, sample) == 127, "first supply remains active");
+  require(value_equals(adc.read(adc.context, sample), 127),
+          "first supply remains active");
   select(2);
-  require(adc.read(adc.context, sample) == 0,
+  require(value_equals(adc.read(adc.context, sample), 0),
           "disabled supply has no ADC voltage");
   midplane.reset();
-  require(adc.read(adc.context, sample) == 127,
+  require(value_equals(adc.read(adc.context, sample), 127),
           "midplane reset restores supply enables");
   select(4);
   environment.positive_3v3 = 0;
-  require(adc.read(adc.context, sample) == 0,
+  require(value_equals(adc.read(adc.context, sample), 0),
           "faulted rail is observable rather than normalized");
   select(6);
   require(!adc.read(adc.context, sample),

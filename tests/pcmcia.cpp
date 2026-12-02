@@ -6,6 +6,8 @@
 #include <print>
 #include <string_view>
 #include <dynamips/macros.h>
+
+#include "expected_value.h"
 import devices.clpd6729;
 import devices.gt64120;
 import jit.memory;
@@ -116,14 +118,16 @@ fn configuration() -> void {
               {{0x100000403ULL}, std::endian::little, mem::access_size::byte}),
           "BAR probing cannot retain stale port decoding");
   f.write_config(0x10, 0x501);
-  require(f.read_config(0x10) == 0x501 &&
-              !f.ports.read(f.ports.context, {{0x100000403ULL},
-                                              std::endian::little,
-                                              mem::access_size::byte}) &&
-              f.ports.read(f.ports.context, {{0x100000503ULL},
-                                             std::endian::little,
-                                             mem::access_size::byte}) == 0,
-          "BAR relocation changes decoding within the physical I/O page");
+  require(
+      f.read_config(0x10) == 0x501 &&
+          !f.ports.read(f.ports.context, {{0x100000403ULL},
+                                          std::endian::little,
+                                          mem::access_size::byte}) &&
+          value_equals(f.ports.read(f.ports.context, {{0x100000503ULL},
+                                                      std::endian::little,
+                                                      mem::access_size::byte}),
+                       0),
+      "BAR relocation changes decoding within the physical I/O page");
   const std::array duplicate{f.socket.configuration(),
                              f.socket.configuration()};
   require(!f.controller.configure_functions(duplicate) &&
@@ -131,15 +135,17 @@ fn configuration() -> void {
           "failed PCI update retains existing function mapping");
   for (const std::uint32_t absent : {0x80038000u, 0x80028100u, 0x80028800u}) {
     f.select_config(absent);
-    require(f.pci.read(f.pci.context, {{0x14000cfc},
-                                       std::endian::little,
-                                       mem::access_size::word}) == 0xffffffff,
+    require(value_equals(f.pci.read(f.pci.context, {{0x14000cfc},
+                                                    std::endian::little,
+                                                    mem::access_size::word}),
+                         0xffffffff),
             "different bus/device/function does not alias the PCMCIA function");
   }
   f.select_config(f.address, true);
-  require(f.pci.read(f.pci.context, {{0x14000cf4},
-                                     std::endian::little,
-                                     mem::access_size::word}) == 0xffffffff,
+  require(value_equals(f.pci.read(f.pci.context, {{0x14000cf4},
+                                                  std::endian::little,
+                                                  mem::access_size::word}),
+                       0xffffffff),
           "second PCI root does not alias the PCMCIA function");
 }
 fn empty_sockets() -> void {

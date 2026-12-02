@@ -605,9 +605,11 @@ private:
   std::vector<trace_region> regions_;
 
   fn reset() noexcept -> void {
-    // Only this owner can release the installed entry point.
+    // Only this owner can release the installed entry point. The untyped
+    // AsmJit calls avoid Clang 19 module lookup failures in its templates.
     if (entry_)
-      static_cast<void>(runtime_->release(std::exchange(entry_, nullptr)));
+      static_cast<void>(runtime_->_release(
+          reinterpret_cast<void *>(std::exchange(entry_, nullptr))));
   }
 };
 
@@ -2295,7 +2297,8 @@ public:
       if (const let status = output.finalize())
         return failure(status, 0);
       compiled_block::entry_point entry = nullptr;
-      if (const let status = runtime_->add(&entry, &code))
+      if (const let status =
+              runtime_->_add(reinterpret_cast<void **>(&entry), &code))
         return failure(status, 0);
       return compiled_block{runtime_,
                             entry,

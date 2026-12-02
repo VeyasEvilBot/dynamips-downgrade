@@ -10,6 +10,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import jit.interpreter;
 import jit.amd64;
 import jit.ir;
@@ -315,7 +317,7 @@ fn memory_faults_and_aliases() -> void {
               fault.error().completed_instructions == 3 &&
               fault.error().access.address.value == 0x9000 &&
               state.registers[1] == 1 &&
-              (*memory)->load<std::uint32_t>({0x1100}) == 1,
+              value_equals((*memory)->load<std::uint32_t>({0x1100}), 1),
           "delay-slot faults preserve earlier stores and report the completed "
           "prefix");
   constexpr std::array<cpu::instruction_word, 2> changing{
@@ -326,11 +328,12 @@ fn memory_faults_and_aliases() -> void {
   state.registers[2] = 0x24040009;
   const let changed =
       interp::execute(changing, {0x1000}, state, **memory, code);
-  require(changed && changed->instructions == 1 && changed->next_pc == 0x1004 &&
-              state.registers[4] == 0 &&
-              (*memory)->fetch<std::uint32_t>({0x1004}) == 0x24040009,
-          "writes through executable aliases stop before stale decoded "
-          "instructions");
+  require(
+      changed && changed->instructions == 1 && changed->next_pc == 0x1004 &&
+          state.registers[4] == 0 &&
+          value_equals((*memory)->fetch<std::uint32_t>({0x1004}), 0x24040009),
+      "writes through executable aliases stop before stale decoded "
+      "instructions");
 
   constexpr std::array<cpu::instruction_word, 3> linked{
       {{0xc0610000}, {0x24210001}, {0xe0610000}}};
@@ -338,7 +341,7 @@ fn memory_faults_and_aliases() -> void {
   state.registers[3] = 0x3100;
   const let linked_result = interp::execute(linked, {0x8000}, state, **memory);
   require(linked_result && state.registers[1] == 1 &&
-              (*memory)->load<std::uint32_t>({0x1100}) == 2,
+              value_equals((*memory)->load<std::uint32_t>({0x1100}), 2),
           "LL/SC operates on physical reservations and reports success in the "
           "source register");
 }

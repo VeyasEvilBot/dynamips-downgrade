@@ -11,6 +11,8 @@
 #include <utility>
 #include <vector>
 #include <dynamips/macros.h>
+
+#include "expected_value.h"
 import jit.amd64;
 import jit.ir;
 import jit.memory;
@@ -240,7 +242,7 @@ fn code_write_guard(const amd::compiler &compiler, bool path_only = false)
   require(
       result && result->next_pc == 0x3000 && result->instructions == 2 &&
           result->blocks == 1 && state.registers[9] == 0 &&
-          f.memory->load<std::uint32_t>({0x7000}) == 0x24090063,
+          value_equals(f.memory->load<std::uint32_t>({0x7000}), 0x24090063),
       "a return-slot code write exits before chaining into the stale target");
 }
 fn cpu_barrier(const amd::compiler &compiler, bool path_only = false)
@@ -425,7 +427,7 @@ fn second_instance_code_write(const amd::compiler &compiler) -> void {
   require(result && result->next_pc == 0x3004 && result->instructions == 8 &&
               result->blocks == 4 && state.registers[2] == 1 &&
               state.registers[4] == 0 &&
-              f.memory->load<std::uint32_t>({0x9000}) == 0,
+              value_equals(f.memory->load<std::uint32_t>({0x9000}), 0),
           "a code write in a duplicate helper exits before its return and "
           "later context");
 }
@@ -597,7 +599,7 @@ fn internal_cycle_code_write(const amd::compiler &compiler) -> void {
               result->blocks == 14 && state.registers[1] == 1 &&
               state.registers[2] == 2 && state.registers[3] == 3 &&
               state.registers[6] == 0x7000 &&
-              f.memory->load<std::uint32_t>({0x7000}) == 0,
+              value_equals(f.memory->load<std::uint32_t>({0x7000}), 0),
           "a write after repeating the internal cycle exits before its "
           "branch and before any stale helper execution");
 }

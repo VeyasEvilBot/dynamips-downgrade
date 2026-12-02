@@ -13,6 +13,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import jit.memory;
 import jit.uart;
 import jit.devices;
@@ -51,8 +53,8 @@ fn routing() -> void {
   require(bus.add({{0x100000}, 12}, a).has_value() &&
               bus.add({{0x100010}, 12}, b).has_value(),
           "register adjacent devices");
-  require(bus.add({{0x100008}, 12}, b) ==
-              std::unexpected(dev::registration_error::overlap),
+  const let overlap = bus.add({{0x100008}, 12}, b);
+  require(!overlap && overlap.error() == dev::registration_error::overlap,
           "reject overlapping register ranges");
   require(!bus.add({{UINT64_MAX}, 2}, b) && !bus.add({{0}, 0}, b),
           "reject overflowing and empty register ranges");
@@ -77,8 +79,8 @@ fn routing() -> void {
                         ->map_device({0x8000}, {0x100000}, bus.endpoint(), rw)
                         .has_value(),
           "map shared device page");
-  require(bus.add({{0x200000}, 12}, a) ==
-              std::unexpected(dev::registration_error::sealed),
+  const let sealed = bus.add({{0x200000}, 12}, a);
+  require(!sealed && sealed.error() == dev::registration_error::sealed,
           "routing table freezes before exposure to memory");
   require(
       (*memory)->store<std::uint32_t>({0x8000}, 'A').has_value() &&
@@ -88,17 +90,19 @@ fn routing() -> void {
       "route big and little endian writes");
   require(first.output() == "A" && second.output() == "B",
           "devices remain isolated");
-  require((*memory)->load<std::uint32_t, std::endian::little>({0x8004}) ==
-              0x01000000,
+  require(value_equals(
+              (*memory)->load<std::uint32_t, std::endian::little>({0x8004}),
+              0x01000000),
           "bus converts register values to guest byte order");
   const let gap = (*memory)->load<std::uint32_t>({0x800c});
   const let width = (*memory)->load<std::uint16_t>({0x8004});
   require(!gap && gap.error().reason == mem::fault_reason::bus && !width &&
               width.error().reason == mem::fault_reason::unsupported_size,
           "reject register gaps and unsupported widths");
-  require((*memory)->load<std::uint32_t>({0x8020}) == 0x78563412 &&
-              (*memory)->load<std::uint32_t, std::endian::little>({0x8020}) ==
-                  0x12345678,
+  require(value_equals((*memory)->load<std::uint32_t>({0x8020}), 0x78563412) &&
+              value_equals(
+                  (*memory)->load<std::uint32_t, std::endian::little>({0x8020}),
+                  0x12345678),
           "little endian register device supports either guest access order");
   const let crossing = (*memory)->load<std::uint32_t>({0x8024});
   const let readonly = (*memory)->store<std::uint32_t>({0x8020}, 0);
@@ -111,14 +115,14 @@ fn routing() -> void {
   require(first.receive(input) == 1, "queue input before reset");
   bus.reset();
   require(first.pending() == 0 &&
-              (*memory)->load<std::uint32_t>({0x8004}) == 1 &&
+              value_equals((*memory)->load<std::uint32_t>({0x8004}), 1) &&
               second.output() == "B",
           "reset clears only the device with a reset hook");
   dev::bus full;
   for (std::size_t i = 0; i < dev::bus::capacity; i++)
     require(full.add({{i * 16}, 12}, b).has_value(), "fill bounded bus");
-  require(full.add({{0x1000}, 12}, b) ==
-              std::unexpected(dev::registration_error::full),
+  const let overflow = full.add({{0x1000}, 12}, b);
+  require(!overflow && overflow.error() == dev::registration_error::full,
           "bounded registration does not allocate overflow storage");
 }
 

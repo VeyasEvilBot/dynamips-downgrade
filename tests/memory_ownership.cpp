@@ -16,6 +16,8 @@
 
 #include <dynamips/macros.h>
 
+#include "expected_value.h"
+
 import jit.amd64;
 import jit.ir;
 import jit.dispatch;
@@ -133,10 +135,12 @@ fn tracked_writers() -> void {
           "host API alias stores update tracked code");
   std::array<std::byte, 4> replacement;
   raw_word(replacement.data(), 0x3403000d);
-  require(f.memory->load_linked<std::uint32_t>({0x5000}).has_value() &&
-              f.memory->write_physical({0}, replacement).has_value() &&
-              f.memory->store_conditional<std::uint32_t>({0x5000}, 0) == false,
-          "physical DMA write uses coherency and clears the reservation");
+  require(
+      f.memory->load_linked<std::uint32_t>({0x5000}).has_value() &&
+          f.memory->write_physical({0}, replacement).has_value() &&
+          value_equals(f.memory->store_conditional<std::uint32_t>({0x5000}, 0),
+                       false),
+      "physical DMA write uses coherency and clears the reservation");
   f.run(3);
   require(f.cpu.registers[3] == 13,
           "physical DMA updates executable code across tracked slices");
@@ -147,7 +151,7 @@ fn opaque_effects() -> void {
   f.run(3);
   f.callback.address = f.ram.data();
   f.callback.bits = 0x34030009;
-  require(f.memory->load<std::uint32_t>({0xd000}) == 0,
+  require(value_equals(f.memory->load<std::uint32_t>({0xd000}), 0),
           "invoke opaque callback between execution slices");
   f.run(3);
   require(f.callback.reads == 1 && f.cpu.registers[3] == 9,
@@ -400,14 +404,16 @@ fn linked_stores() -> void {
   const let stamp = f.memory->stamp(f.registers);
   const let before = stamp.value();
   require(
-      f.memory->store_conditional<std::uint32_t>(f.address(target), 1) ==
-              false &&
+      value_equals(
+          f.memory->store_conditional<std::uint32_t>(f.address(target), 1),
+          false) &&
           !monitor.modified && stamp.value() == before,
       "failed conditional stores do not observe a write or increment versions");
   require(
       f.memory->load_linked<std::uint32_t>(f.address(target)).has_value() &&
-          f.memory->store_conditional<std::uint32_t>(f.address(target, true),
-                                                     2) == true &&
+          value_equals(f.memory->store_conditional<std::uint32_t>(
+                           f.address(target, true), 2),
+                       true) &&
           monitor.modified && stamp.value() == before + 1,
       "successful conditional alias stores observe state and update versions");
   monitor.modified = false;
@@ -415,8 +421,9 @@ fn linked_stores() -> void {
       f.memory->load_linked<std::uint32_t>(f.address(target)).has_value() &&
           f.memory->store<std::uint32_t>(f.address(target, true), 3)
               .has_value() &&
-          f.memory->store_conditional<std::uint32_t>(f.address(target), 4) ==
-              false &&
+          value_equals(
+              f.memory->store_conditional<std::uint32_t>(f.address(target), 4),
+              false) &&
           monitor.modified && stamp.value() == before + 2,
       "ordinary state alias stores preserve reservation clearing semantics");
 }
@@ -759,7 +766,7 @@ fn mmio_effects() -> void {
                             mem::translation_effect::guest_state_preserving);
   const let before = f.memory->external_generation();
   const let scope = f.memory->monitor_writes(&f.monitor);
-  require(f.memory->load<std::uint32_t>({address}) == 0x1234 &&
+  require(value_equals(f.memory->load<std::uint32_t>({address}), 0x1234) &&
               f.memory->store<std::uint32_t>({address}, 7).has_value() &&
               f.original.calls == 2 && f.device.reads == 1 &&
               f.device.writes == 1 && f.device.value == 7 &&
@@ -775,8 +782,9 @@ fn setter_invalidates() -> void {
   f.put(mem::page_size, 0x55667788);
   f.memory->set_translation(&f.original, &translation::resolve,
                             mem::translation_effect::guest_state_preserving);
-  require(f.memory->load<std::uint32_t>({address}) == 0x11223344 &&
-              f.memory->load_linked<std::uint32_t>({address}) == 0x11223344,
+  require(value_equals(f.memory->load<std::uint32_t>({address}), 0x11223344) &&
+              value_equals(f.memory->load_linked<std::uint32_t>({address}),
+                           0x11223344),
           "warm RAM translation and a reservation");
   const let generation = f.memory->mapping_generation();
   const let epoch = f.memory->external_generation();
@@ -785,19 +793,21 @@ fn setter_invalidates() -> void {
   require(
       f.memory->mapping_generation() != generation &&
           f.memory->external_generation() != epoch &&
-          f.memory->store_conditional<std::uint32_t>({address}, 0) == false,
+          value_equals(f.memory->store_conditional<std::uint32_t>({address}, 0),
+                       false),
       "even identical preserving setters invalidate proof and reservations");
   f.memory->set_translation(&f.replacement, &translation::resolve,
                             mem::translation_effect::guest_state_preserving);
-  require(f.memory->load<std::uint32_t>({address}) == 0x55667788 &&
+  require(value_equals(f.memory->load<std::uint32_t>({address}), 0x55667788) &&
               f.replacement.calls == 1,
           "setter changes cannot reuse a stale cached host page");
   f.memory->set_translation(&f.replacement, &translation::resolve);
   {
     const let scope = f.memory->monitor_writes(&f.monitor);
-    require(f.memory->load<std::uint32_t>({address}) == 0x55667788 &&
-                f.monitor.modified && f.hook.calls == 1,
-            "a two-argument setter restores opaque effects after pure mode");
+    require(
+        value_equals(f.memory->load<std::uint32_t>({address}), 0x55667788) &&
+            f.monitor.modified && f.hook.calls == 1,
+        "a two-argument setter restores opaque effects after pure mode");
   }
 }
 
