@@ -52,15 +52,21 @@ Router#
 ```
 
 The real-image CLI check enters enable mode, completes `show version` and
-`show ip interface brief`, then stops the emulator cleanly. The configuration
-has empty card slots, so its interface table has no rows. The embedded runtime
-also boots IOS from a provisioned startup-config over its Telnet console, saves
-a changed configuration with `write memory` to the native NVRAM file and boots
-it again. IOS 15.2S and 15.3XB C7200 images execute the trap, overflow-checked
-arithmetic, 64-bit variable shift and FPU move instructions they need. Packet
-delivery, other platforms and the I/O controller remain unvalidated. Erased, unformatted
-bootflash still produces a filesystem warning at startup. Cisco images are not
-distributed here.
+`show ip interface brief`, then stops the emulator cleanly. The embedded
+runtime also boots IOS from a provisioned startup-config over its Telnet
+console, saves a changed configuration with `write memory` to the native NVRAM
+file and boots it again. IOS 15.2S and 15.3XB C7200 images execute the trap,
+overflow-checked arithmetic, 64-bit variable shift and FPU move instructions
+they need.
+
+The two-router check uses IOS 12.4(24)T5, 512 MiB per NPE-400, a
+C7200-IO-FE in slot 0 and a PA-FE-TX in slot 1. Both guests report
+`491520K/32768K bytes of memory` and bring up both FastEthernet interfaces.
+With `10.77.0.1/24` and `10.77.0.2/24` on the slot 1 interfaces, IOS
+reports five of five replies after ARP resolution and both sets of interface
+counters advance. The check stops both emulators and verifies console socket
+cleanup. Erased, unformatted bootflash still produces a filesystem warning at
+startup. Cisco images are distributed separately.
 
 The standalone boot runner also supports C3600 chassis selection for the
 3620, 3640 and 3660. These models expose the chassis EEPROM and FPGA,
@@ -79,10 +85,10 @@ the 3660 (new core vs. legacy).
 | --- | --- | --- |
 | CPU/JIT | MIPS64 integer operations including traps and overflow-checked ADD/SUB, branches and delay slots, HI/LO, CP0, LL/SC, COP1 bit, register and memory transfers | No full floating-point implementation |
 | IR | Compact 16-byte nodes, bounded storage, readable printing and optimization passes | More lowering and optimization work remains |
-| Memory | CPU-owned segments/privilege and TLB translation, physical regions, big-endian RAM/MMIO, coherent physical RAM writes | Wider CPU models and DMA devices remain |
+| Memory | CPU-owned segments/privilege and TLB translation, physical regions, big-endian RAM/MMIO, coherent PCI bus-master RAM writes | Wider CPU models and additional DMA devices remain |
 | Code dispatch | Native AMD64 blocks, writable guest code, byte-change checks and CACHE maintenance | More profiling and architectural validation needed |
-| Machine | ELF/ZIP loading, built-in ROM, NPE-400 geometry with 1–320 MiB RAM, bounded ROMMON variable updates, direct terminal, optional Unix or Telnet console, an embedded worker-thread lifecycle with reattachable console, and NVRAM/bootflash state files with IOS NVRAM-filesystem startup and private configurations | The standalone CLI accepts one console client per run; compressed NVRAM configurations are reported as unsupported |
-| Devices | SCN2681 console/aux with IRQs, EEPROM, FPGA, DS1620/voltage inputs, Intel bootflash, GT64120 PCI routing and two empty CL-PD6729 sockets | PCMCIA cards, DMA, network cards and packet delivery remain |
+| Machine | ELF/ZIP loading, built-in ROM, NPE-400 geometry with 1–512 MiB RAM, bounded ROMMON variable updates, direct terminal, optional Unix or Telnet console, an embedded worker-thread lifecycle with reattachable console, and NVRAM/bootflash state files with IOS NVRAM-filesystem startup and private configurations | The standalone CLI accepts one console client per run; compressed NVRAM configurations are reported as unsupported |
+| Devices | SCN2681 console/aux with IRQs, EEPROM, FPGA, DS1620/voltage inputs, Intel bootflash, GT64120 PCI routing and linked RAM DMA, two empty CL-PD6729 sockets, and DEC21140 FastEthernet on C7200-IO-FE and PA-FE-TX | CL-PD6729 card memory, additional GT64120 DMA modes and other port adapters remain |
 | Time | CP0 Count/Compare, wired-OR device IRQ routing and eligible interrupt delivery at block boundaries | Virtual instruction-based timing; deterministic event scheduling remains |
 
 Translation-cache invalidation revalidates executable backing independently of
@@ -170,6 +176,11 @@ and `--chassis 3620`, `--chassis 3640`, or `--chassis 3660`. For example:
 mise run run:c7200 -- --platform c3600 --chassis 3640 --stdio --ios /path/to/c3640-ios.bin
 ```
 
+`c7200-boot` and `run:c7200` also accept `--ram MB`, `--card SLOT MODEL`
+and `--udp SLOT LOCAL_PORT REMOTE_HOST REMOTE_PORT`. Configure a C7200-IO-FE
+in slot 0 or a PA-FE-TX in slots 1–6. Each card exposes port 0. For a
+two-router IOS check, build `c7200-boot`, set `DYNAMIPS_IOS_IMAGE` to a
+local 12.4(24)T5 image and run `python3 tests/c7200_ethernet.py /path/to/c7200-boot`.
 `jit-playground` is a development fixture. The legacy `dynamips` executable
 retains its existing behavior.
 
@@ -263,6 +274,13 @@ interleaved Intel 28F016SA chips with identification, status, programming and
 block erase. Its erased backing, NVRAM and updated ROMMON variables are volatile
 across process restarts; ROMMON updates survive machine reset. These devices
 do not provide a saved-state or persistent-storage contract yet.
+
+The DEC21140 uses big-endian descriptors and a PCI memory BAR. Its PHY reports
+link when an endpoint is attached. DMA completions raise port interrupts
+through the midplane FPGA. The UDP endpoint carries one Ethernet frame per
+datagram. Each service slice retains guest descriptors during transmit
+backpressure and a pending received datagram while the guest ring is full.
+UDP delivery remains best effort once traffic reaches the host socket.
 
 Devices use bounded FIFOs and run service hooks between bounded execution
 slices. MMIO callbacks do not perform host I/O. Asio transport stages bytes and
@@ -388,8 +406,8 @@ with-env {DYNAMIPS_IOS_IMAGE: /path/to/c7200-ios.zip} { mise run run:example }
    remains incomplete.
 2. Extend missing CPU instructions, guest exceptions and device interrupts with
    focused semantic tests and real-image checks.
-3. Add card and network-device behavior on the existing MMIO/service contracts,
-   then verify actual packet delivery, shutdown and persistence.
+3. Extend the MMIO and service models to additional cards and verify their
+   packet delivery, shutdown and native state files.
 4. Grow the embedding API with port adapters, NIOs, persistence and a TCP
    console as they are implemented, then move Tethux to it. Keep topology and
    provider orchestration in Tethux.

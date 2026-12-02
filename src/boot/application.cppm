@@ -90,8 +90,7 @@ fn flush_output(Drain &&drain,
 
 // Without a transport, console output goes to stdout unless discarded.
 template <typename Console>
-fn flush_consoles(dynamips::devices::rom_services &services,
-                    Console &io,
+fn flush_consoles(dynamips::devices::rom_services &services, Console &io,
                     dynamips::host::console_transport *transport = nullptr,
                     bool *blocked = nullptr, bool discard = false)
     -> std::expected<void, std::error_code> {
@@ -116,8 +115,7 @@ fn flush_consoles(dynamips::devices::rom_services &services,
 // Idle host polling is capped at 1 kHz; pending output bypasses that cadence.
 template <typename Console>
 fn service_console(dynamips::host::console_transport &transport,
-                     dynamips::devices::rom_services &services,
-                     Console &io,
+                     dynamips::devices::rom_services &services, Console &io,
                      std::chrono::steady_clock::time_point &next_poll)
     -> std::expected<bool, std::error_code> {
   for (;;) {
@@ -143,6 +141,35 @@ fn service_console(dynamips::host::console_transport &transport,
       return true;
   }
 }
+
+struct card_option {
+  unsigned slot;
+  std::string_view model;
+};
+
+struct udp_option {
+  unsigned slot;
+  std::uint16_t local_port;
+  std::string_view remote_host;
+  std::uint16_t remote_port;
+};
+
+struct options {
+  // Null selects the ROM built into the library.
+  const char *rom = nullptr;
+  const char *ios = nullptr;
+  std::optional<std::uint64_t> budget;
+  bool dump_ir = false;
+  bool stop_at_handoff = false;
+  std::optional<std::string_view> console_path;
+  bool dump_state = false;
+  bool stdio_console = false;
+  std::string_view platform = "c7200";
+  std::string_view chassis{};
+  std::uint32_t ram_megabytes = dynamips::c7200::base_ram_megabytes;
+  std::span<const card_option> cards{};
+  std::span<const udp_option> udp{};
+};
 
 } // namespace dynamips::boot
 
@@ -185,11 +212,12 @@ fn dump_cpu(machine::instance &board, let &io,
 }
 
 fn run_router(let &router, const char *rom_path, const char *ios_path,
-              std::optional<std::uint64_t> budget, bool dump_ir,
-              std::optional<std::string_view> console_path, bool dump_state,
-              bool stdio_console) -> int {
+                std::optional<std::uint64_t> budget, bool dump_ir,
+                std::optional<std::string_view> console_path, bool dump_state,
+                bool stdio_console) -> int {
   if (!router) {
-    std::println(stderr, "boot: {}", describe(router.error(), rom_path, ios_path));
+    std::println(stderr, "boot: {}",
+                 describe(router.error(), rom_path, ios_path));
     return 1;
   }
   let &services = (*router)->services();
@@ -272,7 +300,7 @@ fn run_router(let &router, const char *rom_path, const char *ios_path,
               static_cast<unsigned>(guest->access.reason),
               guest->access.address.value,
               guest->access.access == jit::memory::access_kind::write ? "write"
-                                                                       : "read",
+                                                                      : "read",
               static_cast<unsigned>(guest->access.size));
           const let physical = machine::physical(guest->access.address.value);
           for (const let &window : model.windows)
@@ -317,20 +345,6 @@ fn run_router(let &router, const char *rom_path, const char *ios_path,
 } // namespace
 
 export namespace dynamips::boot {
-struct options {
-  // Null selects the ROM built into the library.
-  const char *rom = nullptr;
-  const char *ios = nullptr;
-  std::optional<std::uint64_t> budget;
-  bool dump_ir = false;
-  bool stop_at_handoff = false;
-  std::optional<std::string_view> console_path;
-  bool dump_state = false;
-  bool stdio_console = false;
-  std::string_view platform = "c7200";
-  std::string_view chassis{};
-  std::uint32_t ram_megabytes = dynamips::c7200::base_ram_megabytes;
-};
 
 fn run(const options &config) -> int {
   try {
@@ -354,8 +368,14 @@ fn run(const options &config) -> int {
         std::println(stderr, "boot: invalid C3600 chassis: {}", config.chassis);
         return 1;
       }
-      let router = c3600::router::create(
-          {.image = config.ios, .rom = config.rom, .model = model, .boot = mode});
+      if (!config.cards.empty() || !config.udp.empty()) {
+        std::println(stderr, "boot: C3600 network modules are not modeled");
+        return 1;
+      }
+      let router = c3600::router::create({.image = config.ios,
+                                           .rom = config.rom,
+                                           .model = model,
+                                           .boot = mode});
       return run_router(router, config.rom, config.ios, config.budget,
                         config.dump_ir, config.console_path, config.dump_state,
                         config.stdio_console);
@@ -366,9 +386,26 @@ fn run(const options &config) -> int {
       return 1;
     }
     let router = c7200::router::create({.image = config.ios,
-                                        .rom = config.rom,
-                                        .ram_megabytes = config.ram_megabytes,
-                                        .boot = mode});
+                                         .rom = config.rom,
+                                         .ram_megabytes = config.ram_megabytes,
+                                         .boot = mode});
+    const let configuration_error = [&](const c7200::router_error &error) {
+      std::println(stderr, "boot: {}",
+                   c7200::describe(error, config.rom, config.ios));
+      return 1;
+    };
+    if (router) {
+      for (const let &card : config.cards)
+        if (const let fitted = (*router)->add_card(card.slot, card.model);
+            !fitted)
+          return configuration_error(fitted.error());
+      for (const let &link : config.udp)
+        if (const let attached =
+                (*router)->attach_udp(link.slot, 0, link.local_port,
+                                      link.remote_host, link.remote_port);
+            !attached)
+          return configuration_error(attached.error());
+    }
     return run_router(router, config.rom, config.ios, config.budget,
                       config.dump_ir, config.console_path, config.dump_state,
                       config.stdio_console);
