@@ -86,9 +86,12 @@ failure. A bounded
 independent integer interpreter executes cold blocks and provides differential
 checks.
 
-The execution cache retains 8,192 blocks in four-way sets. Cold integer blocks
-use an independent interpreter before native promotion; hot loops use bounded
-native traces. RAM write versions, opaque-callback epochs and byte checks preserve
+The execution cache retains 65,536 entries in four-way sets by default. Cold
+integer blocks use an independent interpreter before native promotion; entries
+that stay hot for 8,191 native calls are promoted to observed paths, with local
+loop traces as the fallback. Inline native loads and stores probe a 4,096-entry
+first-level translation cache and bump RAM write versions directly; watched
+code, reservations and non-RAM backing take the checked helpers. RAM write versions, opaque-callback epochs and byte checks preserve
 code coherency, including physical aliases. Checked native RAM probes retain
 fault/MMIO fallbacks. Traces stop for instruction budgets, timer deadlines,
 code changes and device-service boundaries. Native calls reuse a per-slice
@@ -103,21 +106,24 @@ block and Compare limits; other instruction streams retain the ordinary tiers.
 Speculative discovery requires a guest-state-preserving translation contract.
 Hot ordered paths can include nested calls and guarded returns, with exact source
 validation across physical aliases and repeated guest PCs. Paths are bounded by
-32 blocks, 256 words and four translated pages; native execution retains the existing
-instruction, block and Compare limits. Dispatcher-owned code descriptors use an
+32 blocks, 256 words and four translated pages; direct exits back to a path's
+root continue natively. A native call runs to the caller's instruction, block
+and Compare limits; regions cannot change interrupt state without exiting.
+Exceptions, ERET and CP0 writes flush translation caches only when privilege,
+ERL, KX/SX/UX or the ASID change. Dispatcher-owned code descriptors use an
 explicit stable-range contract; general callers retain live descriptor checks.
-The standalone frontend services host I/O every 1024 guest blocks rather than
-64. Interrupts are still taken between blocks, Count timing is unchanged and
+The standalone frontend services host I/O every 16,384 guest blocks.
+Interrupts are still taken between native calls, Count timing is unchanged and
 idle console polling stays capped at 1 kHz; longer slices let exact Count-wait
 batches and dispatch amortize per-slice host work.
 
 A CPU-pinned screen using the same IOS 12.4(24)T5 image measured median launch to
-`Router>` of 27.15 s with 64-block slices and 22.02 s with 1024-block slices
-(four interleaved pairs, about 19% less time). Legacy reached the same prompt in
-14.22 s in an earlier reference start. These are host-specific startup
-checkpoints; the goal of beating legacy remains unmet. This does not establish
-sustained throughput or networking performance. See `benchmarks/README.md` for
-reproduction commands.
+`Router>` of 13.77 s for the rewrite and 14.10 s for legacy (four interleaved
+pairs; every rewrite start finished first, about 2% less time). Banner to prompt
+was equal at about 13.05 s, so the lead comes from early boot. The previous
+checkpoint measured 22.02 s. These are host-specific startup checkpoints; they
+do not establish sustained throughput or networking performance. See
+`benchmarks/README.md` for reproduction commands.
 
 Unsupported operations report typed failures. Reaching the banner does not
 prove that other images, networking, persistence or teardown are ready.

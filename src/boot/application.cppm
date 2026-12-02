@@ -49,7 +49,7 @@ namespace machine = dynamips::machine;
 // Guest blocks between host service boundaries. Interrupts are still taken
 // between blocks and console polling stays capped at 1 kHz; larger slices let
 // exact Count-wait batches and dispatch amortize per-slice host work.
-constexpr std::size_t slice_blocks = 1024;
+constexpr std::size_t slice_blocks = 16384;
 
 fn load(const char *path)
     -> std::expected<dynamips::firmware::image, dynamips::firmware::error> {
